@@ -21,6 +21,7 @@ from std_srvs.srv import Trigger
 
 from horseshitbot_interfaces.srv import SwitchBackend
 from ..drivers.gamepad_safety import (
+    RecorderToggleTracker,
     ResumeHoldGate,
     find_repo_controller_config,
 )
@@ -80,8 +81,8 @@ DEFAULT_BUTTON_MAP: dict[str, str] = {
     "R3": "e_stop",
     "D-Pad Up": "bin_door",
     "D-Pad Down": "none",
-    "D-Pad Left": "none",
-    "D-Pad Right": "none",
+    "D-Pad Left": "toggle_camera_preview",
+    "D-Pad Right": "toggle_lidar_preview",
     "Options": "none",
     "Menu": "reference_all",
     "Logo": "toggle_controls",
@@ -99,6 +100,8 @@ AVAILABLE_ACTIONS: dict[str, str] = {
     "reference_all": "Reference all actuators",
     "perception_bag_recording": "Perception bag recording",
     "mapping_bag_recording": "Mapping bag recording",
+    "toggle_camera_preview": "Toggle camera web preview",
+    "toggle_lidar_preview": "Toggle LiDAR web preview",
     "toggle_controls": "Toggle TFT controls",
     "none": "Unassigned",
 }
@@ -205,6 +208,9 @@ class GamepadTeleopNode(Node):
         self._cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
         self._gamepad_status_pub = self.create_publisher(String, "/gamepad/status", 10)
         self._gamepad_btn_pub = self.create_publisher(String, "/gamepad/button", 10)
+        self._preview_command_pub = self.create_publisher(
+            String, "/gamepad/preview_command", 10
+        )
         self._lift_pub = self.create_publisher(String, "/lift/command", 10)
         self._brush_pub = self.create_publisher(String, "/brush/command", 10)
         self._bin_door_pub = self.create_publisher(String, "/bin_door/command", 10)
@@ -226,8 +232,7 @@ class GamepadTeleopNode(Node):
         self._raxis_x = 0.0
         self._raxis_y = 0.0
         self._connected = False
-        self._is_percep_recording = False
-        self._is_map_recording = False
+        self._recorders = RecorderToggleTracker()
         self._wheel_status: dict[str, object] | None = None
         self._wheel_status_at: float | None = None
         self._resume_hold = ResumeHoldGate()
@@ -253,6 +258,18 @@ class GamepadTeleopNode(Node):
         self.create_subscription(String, "/gamepad/config", self._cb_config, 10)
         self.create_subscription(
             String, "/wheel_status", self._cb_wheel_status, 10
+        )
+        self.create_subscription(
+            String,
+            "/perception_recorder/status",
+            lambda msg: self._cb_recorder_status("perception", msg),
+            10,
+        )
+        self.create_subscription(
+            String,
+            "/mapping_recorder/status",
+            lambda msg: self._cb_recorder_status("mapping", msg),
+            10,
         )
 
         if not _HAS_EVDEV:
@@ -557,6 +574,10 @@ class GamepadTeleopNode(Node):
             self._toggle_recording("perception")
         elif action == "mapping_bag_recording":
             self._toggle_recording("mapping")
+        elif action in ("toggle_camera_preview", "toggle_lidar_preview"):
+            msg = String()
+            msg.data = action
+            self._preview_command_pub.publish(msg)
         elif action == "toggle_controls":
             msg = String()
             msg.data = "home"
@@ -591,6 +612,25 @@ class GamepadTeleopNode(Node):
         with self._lock:
             self._wheel_status = status
             self._wheel_status_at = time.monotonic()
+
+    def _cb_recorder_status(self, profile: str, msg: String):
+        try:
+            status = json.loads(msg.data)
+        except (TypeError, json.JSONDecodeError):
+            return
+        if not isinstance(status, dict) or not isinstance(
+            status.get("recording"), bool
+        ):
+            return
+        with self._lock:
+            confirmed = self._recorders.update_status(
+                profile, status["recording"]
+            )
+        if confirmed:
+            state = "started" if status["recording"] else "stopped"
+            self.get_logger().info(
+                f"{profile.title()} recording {state} (status confirmed)"
+            )
 
     def _apply_deadzone(self, val: float) -> float:
         if abs(val) < self._deadzone:
@@ -672,21 +712,64 @@ class GamepadTeleopNode(Node):
         self._switch_cli.call_async(req)
 
     def _toggle_recording(self, profile: str = "perception"):
-        if profile == "mapping":
-            if self._is_map_recording:
-                self._call_trigger(self._map_stop_cli)
-            else:
-                self._call_trigger(self._map_start_cli)
-            self._is_map_recording = not self._is_map_recording
-            state = "started" if self._is_map_recording else "stopped"
+        clients = {
+            "perception": (self._percep_start_cli, self._percep_stop_cli),
+            "mapping": (self._map_start_cli, self._map_stop_cli),
+        }
+        start_client, stop_client = clients[profile]
+
+        with self._lock:
+            if self._recorders.pending(profile) is not None:
+                self.get_logger().warning(
+                    f"{profile.title()} recording request already pending"
+                )
+                return
+            current = self._recorders.recording(profile)
+            if current is None:
+                self.get_logger().warning(
+                    f"{profile.title()} recorder status unavailable; toggle ignored"
+                )
+                return
+            client = stop_client if current else start_client
+            if not client.service_is_ready():
+                self.get_logger().warning(
+                    f"Service {client.srv_name} not ready; toggle ignored"
+                )
+                return
+            requested = self._recorders.begin_toggle(profile)
+
+        if requested is None:
+            return
+        operation = "start" if requested else "stop"
+        self.get_logger().info(
+            f"Requesting {operation} for {profile} recording"
+        )
+        future = client.call_async(Trigger.Request())
+        future.add_done_callback(
+            lambda completed, p=profile, op=operation:
+            self._recording_request_done(p, op, completed)
+        )
+
+    def _recording_request_done(self, profile: str, operation: str, future):
+        try:
+            response = future.result()
+            success = bool(response and response.success)
+            message = response.message if response else "empty response"
+        except Exception as exc:
+            success = False
+            message = str(exc)
+
+        with self._lock:
+            self._recorders.acknowledge(profile, success)
+        if success:
+            self.get_logger().info(
+                f"{profile.title()} recording {operation} acknowledged; "
+                "waiting for recorder status"
+            )
         else:
-            if self._is_percep_recording:
-                self._call_trigger(self._percep_stop_cli)
-            else:
-                self._call_trigger(self._percep_start_cli)
-            self._is_percep_recording = not self._is_percep_recording
-            state = "started" if self._is_percep_recording else "stopped"
-        self.get_logger().info(f"{profile.title()} recording {state} (gamepad)")
+            self.get_logger().error(
+                f"{profile.title()} recording {operation} failed: {message}"
+            )
 
 
 def main(args=None):

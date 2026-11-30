@@ -69,6 +69,7 @@ from ..drivers import network_manager as netmgr
 from ..drivers import bluetooth_helper as bth
 from ..drivers.gamepad_safety import (
     CONTROLLER_CONFIG_VERSION,
+    PreviewEventBuffer,
     config_migration_required,
     find_repo_controller_config,
 )
@@ -294,8 +295,8 @@ DEFAULT_BUTTON_MAP = {
     "R3": "e_stop",
     "D-Pad Up": "bin_door",
     "D-Pad Down": "none",
-    "D-Pad Left": "none",
-    "D-Pad Right": "none",
+    "D-Pad Left": "toggle_camera_preview",
+    "D-Pad Right": "toggle_lidar_preview",
     "Options": "none",
     "Menu": "reference_all",
     "Logo": "toggle_controls",
@@ -313,6 +314,8 @@ AVAILABLE_ACTIONS = {
     "reference_all": "Reference all actuators",
     "perception_bag_recording": "Perception bag recording",
     "mapping_bag_recording": "Mapping bag recording",
+    "toggle_camera_preview": "Toggle camera web preview",
+    "toggle_lidar_preview": "Toggle LiDAR web preview",
     "toggle_controls": "Toggle TFT controls",
     "none": "Unassigned",
 }
@@ -432,6 +435,7 @@ class _RosBridge:
             "odom": {},
         }
         self._ws_clients: list[WebSocket] = []
+        self._preview_events = PreviewEventBuffer()
 
         self._frame_lock = threading.Lock()
         self._color_frame: np.ndarray | None = None
@@ -454,6 +458,12 @@ class _RosBridge:
         ros_node.create_subscription(String, "/mapping_recorder/status",
                                      lambda m: self._cb_bag_recorder("mapping_recorder", m), 10)
         ros_node.create_subscription(String, "/gamepad/status", self._cb_gamepad, 10)
+        ros_node.create_subscription(
+            String,
+            "/gamepad/preview_command",
+            self._cb_preview_command,
+            10,
+        )
 
         # Optional robot-power inputs. These subscriptions are harmless when
         # no battery/Modbus node is publishing yet.
@@ -587,6 +597,22 @@ class _RosBridge:
             data = {"raw": msg.data}
         with self._lock:
             self._state["gamepad"] = data
+
+    def _cb_preview_command(self, msg: String):
+        with self._lock:
+            event = self._preview_events.publish(msg.data)
+        if event is None:
+            self.node.get_logger().warning(
+                f"Ignoring unknown preview command: {msg.data}"
+            )
+
+    def preview_cursor(self) -> int:
+        with self._lock:
+            return self._preview_events.cursor
+
+    def preview_events_after(self, cursor: int) -> list[dict[str, object]]:
+        with self._lock:
+            return self._preview_events.after(cursor)
 
     def _merge_battery(self, update: dict):
         with self._lock:
@@ -1562,9 +1588,16 @@ class WebDashboardNode(Node):
         @app.websocket("/ws")
         async def websocket_endpoint(ws: WebSocket):
             await ws.accept()
+            # A newly connected browser starts at the current cursor so old
+            # button presses are never replayed after a reconnect.
+            preview_cursor = bridge.preview_cursor()
             try:
                 while True:
                     data = bridge.snapshot()
+                    preview_events = bridge.preview_events_after(preview_cursor)
+                    if preview_events:
+                        data["preview_commands"] = preview_events
+                        preview_cursor = int(preview_events[-1]["sequence"])
                     await ws.send_json(data)
                     await asyncio.sleep(0.1)
             except WebSocketDisconnect:
