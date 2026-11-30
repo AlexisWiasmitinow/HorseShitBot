@@ -1,5 +1,6 @@
 mks_bus_node:
   ros__parameters:
+    allow_unvalidated_estop_release: true
     port: "/dev/mksbus"
     baud: 19200
     # Per-call Modbus timeout. A normal acknowledged speed write at 19200
