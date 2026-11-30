@@ -1033,7 +1033,7 @@
         <ul class="controller-tips-list">
           <li>Live input highlights the button or axis you press.</li>
           <li>Hold actions are active only while the button is held.</li>
-          <li>E-STOP is always active and overrides other commands.</li>
+          <li>Default safety controls: R3 immediately E-STOPs; hold RT for 1.5 seconds with neutral sticks to request Resume.</li>
           <li>Changes take effect immediately after saving.</li>
         </ul>
       </div>
@@ -1055,7 +1055,7 @@
 
       <div class="controller-actions-row">
         <div class="controller-actions-left">
-          <button type="button" onclick="resetCtrlConfig()">Reset to defaults</button>
+          <button type="button" onclick="resetCtrlConfig()">Reset to defaults (confirm &amp; save)</button>
           <button type="button" onclick="saveCtrlDefaults()">Save as defaults</button>
         </div>
         <button class="primary" type="button" onclick="saveCtrlConfig()">Save assignments</button>

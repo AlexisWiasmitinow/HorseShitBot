@@ -271,9 +271,9 @@ class StatusScreenNode(Node):
 
     def _resume_button(self) -> str:
         for btn, action in (self._gamepad.get("button_map") or {}).items():
-            if action == "stop_wheels":
+            if action == "resume_estop":
                 return btn
-        return "B"
+        return "RT"
 
     def _render(self):
         if self._disp is None:

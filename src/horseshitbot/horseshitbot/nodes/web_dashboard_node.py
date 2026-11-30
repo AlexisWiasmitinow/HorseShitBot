@@ -67,6 +67,11 @@ except ImportError:
 
 from ..drivers import network_manager as netmgr
 from ..drivers import bluetooth_helper as bth
+from ..drivers.gamepad_safety import (
+    CONTROLLER_CONFIG_VERSION,
+    config_migration_required,
+    find_repo_controller_config,
+)
 from ..web.assets import AssetVersions
 from ..web.telemetry import (
     battery_percent_from_fraction,
@@ -272,37 +277,33 @@ _CONFIG_FILE = _CONFIG_DIR / "controller_config.json"
 def _find_repo_config() -> Path | None:
     """Walk up from __file__ to find the git repo root, then return the
     source config path.  Works whether running from source or install/."""
-    p = Path(__file__).resolve()
-    for parent in p.parents:
-        candidate = parent / "src" / "horseshitbot" / "config" / "controller_config.json"
-        if (parent / ".git").is_dir() and (parent / "src" / "horseshitbot").is_dir():
-            return candidate
-    return None
+    return find_repo_controller_config(Path(__file__))
 
 _REPO_CONFIG_FILE = _find_repo_config()
 
 DEFAULT_BUTTON_MAP = {
-    "A": "e_stop",
-    "B": "stop_wheels",
+    "A": "perception_bag_recording",
+    "B": "mapping_bag_recording",
     "X": "stop_actuators",
     "Y": "stop_wheels",
-    "LB": "bin_door",
+    "LB": "lift_up",
     "RB": "brush",
-    "LT": "none",
-    "RT": "none",
-    "L3": "e_stop",
+    "LT": "lift_down",
+    "RT": "resume_estop",
+    "L3": "none",
     "R3": "e_stop",
-    "D-Pad Up": "lift_up",
-    "D-Pad Down": "lift_down",
-    "D-Pad Left": "mapping_bag_recording",
+    "D-Pad Up": "bin_door",
+    "D-Pad Down": "none",
+    "D-Pad Left": "none",
     "D-Pad Right": "none",
-    "Options": "perception_bag_recording",
+    "Options": "none",
     "Menu": "reference_all",
     "Logo": "toggle_controls",
 }
 
 AVAILABLE_ACTIONS = {
     "e_stop": "E-STOP (fast stop)",
+    "resume_estop": "Resume E-STOP (hold 1.5 s)",
     "stop_wheels": "Stop wheels (gentle)",
     "stop_actuators": "Stop all actuators",
     "brush": "Brush deploy (hold)",
@@ -349,6 +350,10 @@ class ControllerConfigUpdate(BaseModel):
     buttons: dict[str, str]
 
 
+class ControllerDefaultsReset(BaseModel):
+    confirmed: bool = False
+
+
 class WifiConnectBody(BaseModel):
     ssid: str
     password: str = ""
@@ -384,11 +389,16 @@ def _load_config() -> dict:
                 return json.load(f)
         except Exception:
             pass
-    return {"buttons": dict(DEFAULT_BUTTON_MAP)}
+    return {
+        "version": CONTROLLER_CONFIG_VERSION,
+        "buttons": dict(DEFAULT_BUTTON_MAP),
+    }
 
 
 def _save_config(cfg: dict) -> None:
     _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    cfg = dict(cfg)
+    cfg["version"] = CONTROLLER_CONFIG_VERSION
     with open(_CONFIG_FILE, "w") as f:
         json.dump(cfg, f, indent=2)
 
@@ -897,12 +907,16 @@ class WebDashboardNode(Node):
         @app.get("/api/controller-config")
         async def get_controller_config():
             cfg = _load_config()
+            saved = _CONFIG_FILE.exists()
             return {
                 "buttons": cfg.get("buttons", DEFAULT_BUTTON_MAP),
                 "available_actions": AVAILABLE_ACTIONS,
                 "button_names": BUTTON_NAMES,
                 "axes": AXIS_INFO,
                 "defaults": DEFAULT_BUTTON_MAP,
+                "config_version": cfg.get("version"),
+                "current_config_version": CONTROLLER_CONFIG_VERSION,
+                "migration_required": config_migration_required(cfg, saved=saved),
             }
 
         @app.put("/api/controller-config")
@@ -922,7 +936,10 @@ class WebDashboardNode(Node):
                 if btn not in cleaned:
                     cleaned[btn] = DEFAULT_BUTTON_MAP.get(btn, "none")
 
-            cfg = {"buttons": cleaned}
+            cfg = {
+                "version": CONTROLLER_CONFIG_VERSION,
+                "buttons": cleaned,
+            }
             _save_config(cfg)
 
             msg = String()
@@ -930,6 +947,33 @@ class WebDashboardNode(Node):
             ros_node._config_pub.publish(msg)
 
             return {"success": True, "buttons": cleaned}
+
+        @app.put("/api/controller-config/reset")
+        async def reset_controller_config(body: ControllerDefaultsReset):
+            if not body.confirmed:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "success": False,
+                        "message": "Explicit confirmation is required",
+                    },
+                )
+
+            cleaned = dict(DEFAULT_BUTTON_MAP)
+            cfg = {
+                "version": CONTROLLER_CONFIG_VERSION,
+                "buttons": cleaned,
+            }
+            _save_config(cfg)
+
+            msg = String()
+            msg.data = json.dumps(cfg)
+            ros_node._config_pub.publish(msg)
+            return {
+                "success": True,
+                "buttons": cleaned,
+                "config_version": CONTROLLER_CONFIG_VERSION,
+            }
 
         @app.put("/api/controller-config/defaults")
         async def save_controller_defaults(body: ControllerConfigUpdate):
@@ -952,7 +996,10 @@ class WebDashboardNode(Node):
                 if btn not in cleaned:
                     cleaned[btn] = DEFAULT_BUTTON_MAP.get(btn, "none")
 
-            cfg = {"buttons": cleaned}
+            cfg = {
+                "version": CONTROLLER_CONFIG_VERSION,
+                "buttons": cleaned,
+            }
             try:
                 _REPO_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
                 with open(_REPO_CONFIG_FILE, "w") as f:

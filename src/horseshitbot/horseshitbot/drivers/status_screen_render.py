@@ -267,7 +267,7 @@ class ScreenSnapshot:
     network: list | None = None         # None until the first poll
     gamepad: dict | None = None
     recorders: dict | None = None       # recorder name -> status dict
-    resume_button: str = "B"
+    resume_button: str = "RT"
 
 
 @dataclass(frozen=True)
@@ -502,7 +502,7 @@ def _draw_estop_banner(c, box: Box, resume_button: str):
     title = c.text("robot", inner, (inner.x0, box.cy), "E-STOP ACTIVE",
                    font(13, True), COL_TEXT)
     c.text("robot", Box(title.x1 + 10, box.y0, inner.x1, box.y1), (inner.x1, box.cy),
-           f"Press {resume_button} to resume", font(10), COL_TEXT, anchor="rm")
+           f"Hold {resume_button} 1.5s to resume", font(10), COL_TEXT, anchor="rm")
 
 
 def _draw_tile(c, box: Box, tile: TileInfo, mode: str):
@@ -698,6 +698,7 @@ def _recording_entry(recorders):
 
 ACTION_LABELS = {
     "e_stop": "E-STOP (fast)",
+    "resume_estop": "Resume E-STOP (hold)",
     "stop_wheels": "Stop wheels",
     "stop_actuators": "Stop actuators",
     "brush": "Brush (hold)",

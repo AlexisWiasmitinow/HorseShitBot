@@ -674,6 +674,12 @@ async function loadCtrlConfig() {
     renderCtrlTable();
     if (loading) loading.style.display = "none";
     if (table) table.style.display = "";
+    if (ctrlConfig.migration_required) {
+      showCtrlMsg(
+        "Saved controller assignments use an older format. They remain unchanged; review them and Save, or use Reset to defaults with confirmation.",
+        "warn"
+      );
+    }
   } catch (e) {
     console.error("Failed to load controller config:", e);
     if (loading) loading.textContent = "Failed to load config: " + e.message;
@@ -804,6 +810,8 @@ async function saveCtrlConfig() {
     const result = await resp.json();
     if (result.success) {
       ctrlConfig.buttons = result.buttons;
+      ctrlConfig.config_version = ctrlConfig.current_config_version;
+      ctrlConfig.migration_required = false;
       showCtrlMsg("Saved! Config applied to controller.", "ok");
     } else {
       showCtrlMsg("Save failed.", "err");
@@ -841,13 +849,29 @@ async function saveCtrlDefaults() {
 
 async function resetCtrlConfig() {
   if (!ctrlConfig) return;
-  const defaults = ctrlConfig.defaults || {};
-  const buttons = ctrlConfig.button_names || [];
-  for (const btn of buttons) {
-    const sel = document.getElementById(`ctrl-sel-${btn}`);
-    if (sel && defaults[btn]) sel.value = defaults[btn];
+  const confirmed = window.confirm(
+    "Reset and save the controller defaults? This will overwrite your saved custom button assignments."
+  );
+  if (!confirmed) return;
+
+  try {
+    const resp = await fetch("/api/controller-config/reset", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirmed: true }),
+    });
+    const result = await resp.json();
+    if (!resp.ok || !result.success) {
+      throw new Error(result.message || "Reset failed");
+    }
+    ctrlConfig.buttons = result.buttons;
+    ctrlConfig.config_version = result.config_version;
+    ctrlConfig.migration_required = false;
+    renderCtrlTable();
+    showCtrlMsg("Defaults restored, saved, and applied to the controller.", "ok");
+  } catch (e) {
+    showCtrlMsg("Reset failed: " + e.message, "err");
   }
-  showCtrlMsg("Defaults restored (not saved yet — click Save to apply).", "warn");
 }
 
 function showCtrlMsg(text, type) {
@@ -3164,7 +3188,7 @@ function updateDashboardOverview(data) {
       title: "Emergency stop active",
       summary: "The wheel driver reports that the E-stop latch is active.",
       impact: "All commanded wheel motion is blocked.",
-      recommendation: "Confirm that the area is safe, then clear the E-stop using Resume or the mapped gamepad action.",
+      recommendation: "Confirm that the area is safe, then click Resume or hold RT continuously for 1.5 seconds with both sticks neutral.",
       evidence: [
         ["E-stop flag", "true"],
         ["Backend", wheelBackendName.toUpperCase()],

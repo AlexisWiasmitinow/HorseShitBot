@@ -20,6 +20,10 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 from horseshitbot_interfaces.srv import SwitchBackend
+from ..drivers.gamepad_safety import (
+    ResumeHoldGate,
+    find_repo_controller_config,
+)
 
 try:
     import evdev
@@ -47,12 +51,7 @@ _CONFIG_FILE = _CONFIG_DIR / "controller_config.json"
 
 
 def _find_repo_config() -> Path | None:
-    p = Path(__file__).resolve()
-    for parent in p.parents:
-        candidate = parent / "src" / "horseshitbot" / "config" / "controller_config.json"
-        if (parent / ".git").is_dir() and (parent / "src" / "horseshitbot").is_dir():
-            return candidate
-    return None
+    return find_repo_controller_config(Path(__file__))
 
 
 _REPO_CONFIG_FILE = _find_repo_config()
@@ -69,27 +68,28 @@ BUTTON_NAMES = [
 ]
 
 DEFAULT_BUTTON_MAP: dict[str, str] = {
-    "A": "e_stop",
-    "B": "stop_wheels",
+    "A": "perception_bag_recording",
+    "B": "mapping_bag_recording",
     "X": "stop_actuators",
     "Y": "stop_wheels",
-    "LB": "bin_door",
+    "LB": "lift_up",
     "RB": "brush",
-    "LT": "none",
-    "RT": "none",
-    "L3": "e_stop",
+    "LT": "lift_down",
+    "RT": "resume_estop",
+    "L3": "none",
     "R3": "e_stop",
-    "D-Pad Up": "lift_up",
-    "D-Pad Down": "lift_down",
-    "D-Pad Left": "mapping_bag_recording",
+    "D-Pad Up": "bin_door",
+    "D-Pad Down": "none",
+    "D-Pad Left": "none",
     "D-Pad Right": "none",
-    "Options": "perception_bag_recording",
+    "Options": "none",
     "Menu": "reference_all",
     "Logo": "toggle_controls",
 }
 
 AVAILABLE_ACTIONS: dict[str, str] = {
     "e_stop": "E-STOP (fast stop)",
+    "resume_estop": "Resume E-STOP (hold 1.5 s)",
     "stop_wheels": "Stop wheels (gentle)",
     "stop_actuators": "Stop all actuators",
     "brush": "Brush deploy (hold)",
@@ -228,7 +228,9 @@ class GamepadTeleopNode(Node):
         self._connected = False
         self._is_percep_recording = False
         self._is_map_recording = False
-        self._wheel_estopped = False
+        self._wheel_status: dict[str, object] | None = None
+        self._wheel_status_at: float | None = None
+        self._resume_hold = ResumeHoldGate()
         self._active_inputs: set[str] = set()
         self._button_map: dict[str, str] = _load_config_file()
         self._lock = threading.Lock()
@@ -293,6 +295,7 @@ class GamepadTeleopNode(Node):
             cfg = json.loads(msg.data)
             with self._lock:
                 self._button_map = cfg.get("buttons", self._button_map)
+                self._resume_hold.cancel()
             self.get_logger().info("Controller config updated via topic")
         except Exception as e:
             self.get_logger().warn(f"Invalid config message: {e}")
@@ -390,6 +393,7 @@ class GamepadTeleopNode(Node):
             self._dpad_x = None
             self._lt_pressed = False
             self._rt_pressed = False
+            self._resume_hold.cancel()
             self._cmd_vel_pub.publish(Twist())
 
         if was_connected:
@@ -518,10 +522,11 @@ class GamepadTeleopNode(Node):
     def _execute_press(self, action: str):
         if action == "e_stop":
             self._call_trigger(self._stop_fast_cli)
-        elif action == "stop_wheels":
+        elif action == "resume_estop":
             with self._lock:
-                estopped = self._wheel_estopped
-            self._call_trigger(self._resume_cli if estopped else self._stop_cli)
+                self._resume_hold.press(time.monotonic())
+        elif action == "stop_wheels":
+            self._call_trigger(self._stop_cli)
         elif action == "stop_actuators":
             for pub in (self._lift_pub, self._brush_pub, self._bin_door_pub):
                 msg = String()
@@ -558,7 +563,10 @@ class GamepadTeleopNode(Node):
             self._gamepad_btn_pub.publish(msg)
 
     def _execute_release(self, action: str):
-        if action == "brush":
+        if action == "resume_estop":
+            with self._lock:
+                self._resume_hold.cancel()
+        elif action == "brush":
             msg = String()
             msg.data = "stop"
             self._brush_pub.publish(msg)
@@ -576,11 +584,13 @@ class GamepadTeleopNode(Node):
     def _cb_wheel_status(self, msg: String):
         try:
             status = json.loads(msg.data)
-            estopped = bool(status.get("estopped", False))
         except (TypeError, json.JSONDecodeError):
             return
+        if not isinstance(status, dict):
+            return
         with self._lock:
-            self._wheel_estopped = estopped
+            self._wheel_status = status
+            self._wheel_status_at = time.monotonic()
 
     def _apply_deadzone(self, val: float) -> float:
         if abs(val) < self._deadzone:
@@ -590,6 +600,34 @@ class GamepadTeleopNode(Node):
 
     def _publish_cmd_vel(self):
         with self._lock:
+            now = time.monotonic()
+            sticks_neutral = all(
+                axis == 0.0
+                for axis in (
+                    self._axis_x,
+                    self._axis_y,
+                    self._raxis_x,
+                    self._raxis_y,
+                )
+            )
+            resume = self._resume_hold.evaluate(
+                now,
+                sticks_neutral=sticks_neutral,
+                wheel_status=self._wheel_status,
+                wheel_status_at=self._wheel_status_at,
+            )
+            if resume.ready:
+                # The wheel driver's Resume service performs the acknowledged
+                # two-controller recovery and remains fail-closed. Axes are
+                # verified neutral while this lock is held, so no stale motion
+                # command can race ahead of this request.
+                self._call_trigger(self._resume_cli)
+            elif resume.reason:
+                self.get_logger().warning(
+                    f"Resume E-STOP request rejected: {resume.reason}; "
+                    "release and hold again"
+                )
+
             x = self._axis_x
             y = self._axis_y
             active = sorted(self._active_inputs)
