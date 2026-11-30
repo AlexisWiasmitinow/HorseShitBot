@@ -1,4 +1,5 @@
 {
+  "version": 2,
   "buttons": {
     "A": "perception_bag_recording",
     "B": "mapping_bag_recording",
@@ -7,14 +8,14 @@
     "LB": "lift_up",
     "RB": "brush",
     "LT": "lift_down",
-    "RT": "none",
-    "L3": "e_stop",
+    "RT": "resume_estop",
+    "L3": "none",
     "R3": "e_stop",
     "D-Pad Up": "bin_door",
     "D-Pad Down": "none",
     "D-Pad Left": "none",
     "D-Pad Right": "none",
-    "Options": "e_stop",
+    "Options": "none",
     "Menu": "reference_all",
     "Logo": "toggle_controls"
   }

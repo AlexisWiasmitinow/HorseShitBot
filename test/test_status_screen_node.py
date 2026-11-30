@@ -117,9 +117,9 @@ class TestStatusScreenNode(unittest.TestCase):
 
     def test_resume_button_from_map(self):
         node = self.make_node()
-        self.assertEqual(node._resume_button(), "B")
-        node._gamepad = {"button_map": {"A": "e_stop", "Y": "stop_wheels"}}
-        self.assertEqual(node._resume_button(), "Y")
+        self.assertEqual(node._resume_button(), "RT")
+        node._gamepad = {"button_map": {"R3": "e_stop", "RT": "resume_estop"}}
+        self.assertEqual(node._resume_button(), "RT")
 
     def test_render_and_home_toggle(self):
         node = self.make_node()

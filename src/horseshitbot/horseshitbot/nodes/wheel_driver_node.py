@@ -478,7 +478,8 @@ class WheelDriverNode(Node):
         self._reinforce_hardware_estop()
         resume_btn = self._resume_button_hint()
         self.get_logger().warn(
-            f"E-STOP activated. Press '{resume_btn}' on gamepad or click Resume in the web UI."
+            f"E-STOP activated. Hold '{resume_btn}' for 1.5 s with neutral sticks "
+            "or click Resume in the web UI."
         )
         response.success = True
         response.message = "emergency stop"
@@ -493,11 +494,11 @@ class WheelDriverNode(Node):
             if cfg_path.exists():
                 cfg = json.loads(cfg_path.read_text())
                 for btn, action in (cfg.get("buttons") or {}).items():
-                    if action == "stop_wheels":
+                    if action == "resume_estop":
                         return btn
         except Exception:
             pass
-        return "B"
+        return "RT"
 
     # ── diagnostics ────────────────────────────────────────────
 

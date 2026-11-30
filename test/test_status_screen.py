@@ -88,7 +88,7 @@ THERMALS = [
 WIFI = [{"name": "wlan0", "type": "wifi", "connected": True,
          "ip": "192.168.178.57", "ssid": "HSB-Stable"}]
 PAD = {"connected": True, "name": "Xbox Wireless Controller",
-       "button_map": {"B": "stop_wheels"}}
+       "button_map": {"RT": "resume_estop"}}
 
 
 class WheelTileTest(unittest.TestCase):
@@ -516,13 +516,13 @@ class TestEstopGeometry(unittest.TestCase):
         result = render_dashboard(snapshot(wheel=ESTOP_WHEEL))
         texts = {t.text for t in result.texts("robot")}
         self.assertIn("E-STOP ACTIVE", texts)
-        self.assertIn("Press B to resume", texts)
+        self.assertIn("Hold RT 1.5s to resume", texts)
         self.assertIn("E-STOP", {t.text for t in result.texts("header")})
         self.assertTrue(result.mode.startswith("estop"))
 
     def test_resume_button_follows_mapping(self):
         result = render_dashboard(snapshot(wheel=ESTOP_WHEEL, resume_button="Y"))
-        self.assertIn("Press Y to resume", {t.text for t in result.texts("robot")})
+        self.assertIn("Hold Y 1.5s to resume", {t.text for t in result.texts("robot")})
 
     def test_estop_does_not_move_battery_temps_or_footer(self):
         for estop in ("estop", "estop_faults"):
@@ -557,11 +557,12 @@ class TestEstopGeometry(unittest.TestCase):
 @unittest.skipUnless(fonts_available(), "DejaVu fonts not installed")
 class TestControlsOverlay(unittest.TestCase):
     BUTTON_MAP = {
-        "A": "e_stop", "B": "stop_wheels", "X": "stop_actuators", "Y": "stop_wheels",
-        "LB": "bin_door", "RB": "brush", "LT": "none", "RT": "none", "L3": "e_stop",
-        "R3": "e_stop", "D-Pad Up": "lift_up", "D-Pad Down": "lift_down",
-        "D-Pad Left": "mapping_bag_recording", "D-Pad Right": "none",
-        "Options": "perception_bag_recording", "Menu": "reference_all",
+        "A": "perception_bag_recording", "B": "mapping_bag_recording",
+        "X": "stop_actuators", "Y": "stop_wheels", "LB": "lift_up", "RB": "brush",
+        "LT": "lift_down", "RT": "resume_estop", "L3": "none", "R3": "e_stop",
+        "D-Pad Up": "bin_door", "D-Pad Down": "none",
+        "D-Pad Left": "none", "D-Pad Right": "none",
+        "Options": "none", "Menu": "reference_all",
         "Logo": "toggle_controls",
     }
 
