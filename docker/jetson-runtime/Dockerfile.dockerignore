@@ -1,0 +1,17 @@
+.git
+.cursor
+build
+install
+log
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.mypy_cache
+**/.env
+**/*.mcap
+**/*.db3
+rosbags
+datasets
+models
+docs/YDLidar-SDK-master
+docs/images

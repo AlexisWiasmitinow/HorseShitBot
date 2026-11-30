@@ -1,0 +1,54 @@
+name: horseshitbot-jetson
+
+services:
+  robot:
+    image: ${ROBOT_IMAGE:-ghcr.io/alexiswiasmitinow/horseshitbot-jetson:dev}
+    build:
+      context: ../..
+      dockerfile: docker/jetson-runtime/Dockerfile
+      target: runtime
+      args:
+        L4T_BASE_IMAGE: ${L4T_BASE_IMAGE:-nvcr.io/nvidia/l4t-base:r36.4.0}
+        APP_UID: ${HOST_UID:-1000}
+        APP_GID: ${HOST_GID:-1000}
+        VCS_REF: ${VCS_REF:-unknown}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    network_mode: host
+    restart: "no"
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ROBOT_MODE: ${ROBOT_MODE:-validate}
+      ALLOW_HARDWARE_RUNTIME: ${ALLOW_HARDWARE_RUNTIME:-no}
+      ROBOT_PARAMS_FILE: /config/params.yaml
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-42}
+      ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY:-1}
+      RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+      ENABLE_CAMERA: ${ENABLE_CAMERA:-true}
+      ENABLE_MKS: ${ENABLE_MKS:-true}
+      ENABLE_LIDAR: ${ENABLE_LIDAR:-true}
+      ENABLE_BATTERY: ${ENABLE_BATTERY:-true}
+      ENABLE_IMU: ${ENABLE_IMU:-true}
+    volumes:
+      - ../../src/horseshitbot/config/params.yaml:/config/params.yaml:ro
+      - ../../src/horseshitbot/config/battery_modbus.yaml:/opt/horseshitbot/share/horseshitbot/config/battery_modbus.yaml:ro
+      - ../../src/horseshitbot/config:/home/hsb/.config/horseshitbot:ro
+      - validation-rosbags:/home/hsb/rosbags
+      - validation-logs:/home/hsb/log
+      - validation-calibration:/data/calibration
+      - validation-models:/home/hsb/models
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+      - /run/horseshitbot:rw,nosuid,nodev,size=16m
+
+volumes:
+  validation-rosbags:
+  validation-logs:
+  validation-calibration:
+  validation-models:
