@@ -199,6 +199,7 @@ function connectWs() {
     dashboardRuntime.telemetryLastSeenAt = Date.now();
     dashboardRuntime.telemetryConnected = true;
     try {
+      handlePreviewCommands(data.preview_commands);
       updateDashboard(data);
       lastGamepad = data.gamepad || {};
       activeInputs = lastGamepad.active_inputs || [];
@@ -207,6 +208,14 @@ function connectWs() {
       reportTelemetryError("update", e);
     }
   };
+}
+
+function handlePreviewCommands(commands) {
+  if (!Array.isArray(commands)) return;
+  for (const command of commands) {
+    if (command?.action === "toggle_camera_preview") toggleCamera();
+    else if (command?.action === "toggle_lidar_preview") toggleLidar();
+  }
 }
 
 // Telemetry arrives 10x per second, so log each distinct failure only once;
@@ -1805,17 +1814,7 @@ let lidarScanning = false;
 let lidarPoints = [];
 let lidarAnimFrame = null;
 
-async function startLidar() {
-  try {
-    const resp = await fetch("/api/lidar/start", { method: "POST" });
-    const r = await resp.json();
-    if (!r.success) {
-      const el = document.getElementById("lidar-status");
-      if (el) { el.textContent = r.message || "Failed"; el.className = "lidar-status err"; }
-      return;
-    }
-  } catch (e) { console.error("Lidar start failed:", e); return; }
-
+function startLidar() {
   lidarScanning = true;
   document.getElementById("lidar-toggle").innerHTML = '<span class="button-play">■</span> Stop Preview';
   document.getElementById("lidar-toggle").className = "danger compact preview-toggle";
@@ -1825,9 +1824,7 @@ async function startLidar() {
   syncDashboardSensorControls();
 }
 
-async function stopLidar() {
-  try { await fetch("/api/lidar/stop", { method: "POST" }); } catch (e) { /* ignore */ }
-
+function stopLidar() {
   lidarScanning = false;
   lidarPoints = [];
   document.getElementById("lidar-toggle").innerHTML = '<span class="button-play">▶</span> Start Preview';

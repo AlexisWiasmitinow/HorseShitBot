@@ -1,13 +1,14 @@
-"""Hardware-independent safety helpers for gamepad E-STOP recovery."""
+"""Hardware-independent helpers for safe gamepad actions."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from collections import deque
 from typing import Mapping
 
 
-CONTROLLER_CONFIG_VERSION = 2
+CONTROLLER_CONFIG_VERSION = 3
 RESUME_HOLD_SECONDS = 1.5
 WHEEL_STATUS_MAX_AGE_SECONDS = 1.0
 
@@ -26,6 +27,97 @@ def find_repo_controller_config(start: Path) -> Path | None:
 def config_migration_required(config: Mapping[str, object], *, saved: bool) -> bool:
     """Legacy saved mappings stay active until the user explicitly saves/resets."""
     return saved and config.get("version") != CONTROLLER_CONFIG_VERSION
+
+
+class RecorderToggleTracker:
+    """Track recorder truth and serialize toggle requests.
+
+    The recorder status topic is the sole source of truth. A successful service
+    response only acknowledges the request; the pending operation remains until
+    status confirms the requested state.
+    """
+
+    PROFILES = ("perception", "mapping")
+
+    def __init__(self):
+        self._recording: dict[str, bool | None] = {
+            profile: None for profile in self.PROFILES
+        }
+        self._pending: dict[str, bool | None] = {
+            profile: None for profile in self.PROFILES
+        }
+
+    def update_status(self, profile: str, recording: bool) -> bool:
+        self._validate_profile(profile)
+        value = bool(recording)
+        self._recording[profile] = value
+        confirmed = self._pending[profile] == value
+        if confirmed:
+            self._pending[profile] = None
+        return confirmed
+
+    def begin_toggle(self, profile: str) -> bool | None:
+        """Return the requested state, or None when no safe request can start."""
+        self._validate_profile(profile)
+        if self._pending[profile] is not None:
+            return None
+        current = self._recording[profile]
+        if current is None:
+            return None
+        requested = not current
+        self._pending[profile] = requested
+        return requested
+
+    def acknowledge(self, profile: str, success: bool) -> None:
+        self._validate_profile(profile)
+        if not success:
+            self._pending[profile] = None
+
+    def cancel(self, profile: str) -> None:
+        self._validate_profile(profile)
+        self._pending[profile] = None
+
+    def recording(self, profile: str) -> bool | None:
+        self._validate_profile(profile)
+        return self._recording[profile]
+
+    def pending(self, profile: str) -> bool | None:
+        self._validate_profile(profile)
+        return self._pending[profile]
+
+    @classmethod
+    def _validate_profile(cls, profile: str) -> None:
+        if profile not in cls.PROFILES:
+            raise ValueError(f"Unknown recorder profile: {profile}")
+
+
+class PreviewEventBuffer:
+    """Bounded transient preview events with reconnect-safe cursors."""
+
+    VALID_ACTIONS = frozenset({
+        "toggle_camera_preview",
+        "toggle_lidar_preview",
+    })
+
+    def __init__(self, max_events: int = 128):
+        self._sequence = 0
+        self._events: deque[dict[str, object]] = deque(maxlen=max_events)
+
+    @property
+    def cursor(self) -> int:
+        return self._sequence
+
+    def publish(self, action: str) -> dict[str, object] | None:
+        if action not in self.VALID_ACTIONS:
+            return None
+        self._sequence += 1
+        event = {"sequence": self._sequence, "action": action}
+        self._events.append(event)
+        return dict(event)
+
+    def after(self, cursor: int) -> list[dict[str, object]]:
+        return [dict(event) for event in self._events
+                if int(event["sequence"]) > cursor]
 
 
 @dataclass(frozen=True)

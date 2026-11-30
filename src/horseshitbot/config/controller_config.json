@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "buttons": {
     "A": "perception_bag_recording",
     "B": "mapping_bag_recording",
@@ -13,8 +13,8 @@
     "R3": "e_stop",
     "D-Pad Up": "bin_door",
     "D-Pad Down": "none",
-    "D-Pad Left": "none",
-    "D-Pad Right": "none",
+    "D-Pad Left": "toggle_camera_preview",
+    "D-Pad Right": "toggle_lidar_preview",
     "Options": "none",
     "Menu": "reference_all",
     "Logo": "toggle_controls"

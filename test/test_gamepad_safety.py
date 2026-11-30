@@ -14,6 +14,8 @@ sys.path.insert(0, str(PACKAGE_ROOT))
 
 from horseshitbot.drivers.gamepad_safety import (  # noqa: E402
     CONTROLLER_CONFIG_VERSION,
+    PreviewEventBuffer,
+    RecorderToggleTracker,
     ResumeHoldGate,
     config_migration_required,
     find_repo_controller_config,
@@ -33,8 +35,8 @@ EXPECTED_DEFAULTS = {
     "R3": "e_stop",
     "D-Pad Up": "bin_door",
     "D-Pad Down": "none",
-    "D-Pad Left": "none",
-    "D-Pad Right": "none",
+    "D-Pad Left": "toggle_camera_preview",
+    "D-Pad Right": "toggle_lidar_preview",
     "Options": "none",
     "Menu": "reference_all",
     "Logo": "toggle_controls",
@@ -151,6 +153,8 @@ class ControllerConfigTest(unittest.TestCase):
         self.assertEqual(repo_cfg["version"], CONTROLLER_CONFIG_VERSION)
         self.assertIn("resume_estop", gamepad_actions)
         self.assertIn("resume_estop", dashboard_actions)
+        self.assertIn("toggle_camera_preview", gamepad_actions)
+        self.assertIn("toggle_lidar_preview", dashboard_actions)
 
     def test_r3_is_only_default_estop_and_no_dpad_resume(self):
         self.assertEqual(
@@ -159,7 +163,14 @@ class ControllerConfigTest(unittest.TestCase):
         )
         self.assertEqual(EXPECTED_DEFAULTS["RT"], "resume_estop")
         self.assertEqual(EXPECTED_DEFAULTS["Y"], "stop_wheels")
-        self.assertEqual(EXPECTED_DEFAULTS["D-Pad Right"], "none")
+        self.assertEqual(EXPECTED_DEFAULTS["L3"], "none")
+        self.assertEqual(EXPECTED_DEFAULTS["Options"], "none")
+        self.assertEqual(
+            EXPECTED_DEFAULTS["D-Pad Left"], "toggle_camera_preview"
+        )
+        self.assertEqual(
+            EXPECTED_DEFAULTS["D-Pad Right"], "toggle_lidar_preview"
+        )
 
     def test_legacy_saved_mapping_requires_explicit_migration(self):
         legacy = {"buttons": {"Options": "e_stop"}}
@@ -203,6 +214,126 @@ class ControllerConfigTest(unittest.TestCase):
         segment = ast.get_source_segment(node_source, execute_press)
         self.assertIn("self._call_trigger(self._stop_cli)", segment)
         self.assertNotIn("_resume_cli if", segment)
+
+
+class RecorderToggleTrackerTest(unittest.TestCase):
+    def test_a_starts_then_stops_perception(self):
+        state = RecorderToggleTracker()
+        state.update_status("perception", False)
+        self.assertTrue(state.begin_toggle("perception"))
+        state.acknowledge("perception", True)
+        self.assertTrue(state.pending("perception"))
+        self.assertTrue(state.update_status("perception", True))
+        self.assertFalse(state.begin_toggle("perception"))
+        state.acknowledge("perception", True)
+        self.assertTrue(state.update_status("perception", False))
+
+    def test_b_starts_then_stops_mapping_independently(self):
+        state = RecorderToggleTracker()
+        state.update_status("perception", True)
+        state.update_status("mapping", False)
+        self.assertTrue(state.begin_toggle("mapping"))
+        self.assertIsNone(state.pending("perception"))
+        self.assertTrue(state.recording("perception"))
+        state.acknowledge("mapping", True)
+        state.update_status("mapping", True)
+        self.assertFalse(state.begin_toggle("mapping"))
+
+    def test_dashboard_status_resynchronizes_next_toggle(self):
+        state = RecorderToggleTracker()
+        state.update_status("perception", False)
+        state.update_status("perception", True)
+        self.assertFalse(state.begin_toggle("perception"))
+
+    def test_failure_does_not_change_actual_state(self):
+        state = RecorderToggleTracker()
+        state.update_status("mapping", False)
+        self.assertTrue(state.begin_toggle("mapping"))
+        state.acknowledge("mapping", False)
+        self.assertFalse(state.recording("mapping"))
+        self.assertIsNone(state.pending("mapping"))
+        self.assertTrue(state.begin_toggle("mapping"))
+
+    def test_pending_request_blocks_repeated_presses_until_status_confirms(self):
+        state = RecorderToggleTracker()
+        state.update_status("perception", False)
+        self.assertTrue(state.begin_toggle("perception"))
+        self.assertIsNone(state.begin_toggle("perception"))
+        state.acknowledge("perception", True)
+        self.assertIsNone(state.begin_toggle("perception"))
+        state.update_status("perception", True)
+        self.assertFalse(state.begin_toggle("perception"))
+
+    def test_unknown_status_fails_closed(self):
+        self.assertIsNone(
+            RecorderToggleTracker().begin_toggle("perception")
+        )
+
+
+class PreviewEventBufferTest(unittest.TestCase):
+    def test_camera_and_lidar_are_edge_events(self):
+        events = PreviewEventBuffer()
+        cursor = events.cursor
+        events.publish("toggle_camera_preview")
+        events.publish("toggle_lidar_preview")
+        self.assertEqual(
+            [event["action"] for event in events.after(cursor)],
+            ["toggle_camera_preview", "toggle_lidar_preview"],
+        )
+
+    def test_gamepad_dispatch_is_once_per_physical_edge(self):
+        source = (
+            PACKAGE_ROOT / "horseshitbot" / "nodes" / "gamepad_teleop_node.py"
+        ).read_text()
+        tree = ast.parse(source)
+        handle_event = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_handle_event"
+        )
+        axis_button = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_axis_button"
+        )
+        key_segment = ast.get_source_segment(source, handle_event)
+        axis_segment = ast.get_source_segment(source, axis_button)
+        self.assertIn("if event.value == 1:", key_segment)
+        self.assertIn("elif event.value == 0:", key_segment)
+        self.assertNotIn("event.value == 2", key_segment)
+        self.assertIn("new_btn != prev_btn", axis_segment)
+
+    def test_reconnect_cursor_does_not_replay_old_events(self):
+        events = PreviewEventBuffer()
+        events.publish("toggle_camera_preview")
+        reconnect_cursor = events.cursor
+        self.assertEqual(events.after(reconnect_cursor), [])
+        events.publish("toggle_lidar_preview")
+        self.assertEqual(
+            [event["action"] for event in events.after(reconnect_cursor)],
+            ["toggle_lidar_preview"],
+        )
+
+    def test_preview_actions_do_not_dispatch_recording_or_sensor_services(self):
+        gamepad_source = (
+            PACKAGE_ROOT / "horseshitbot" / "nodes" / "gamepad_teleop_node.py"
+        ).read_text()
+        app_js = (
+            PACKAGE_ROOT / "horseshitbot" / "web" / "static" / "app.js"
+        ).read_text()
+        tree = ast.parse(gamepad_source)
+        execute_press = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_execute_press"
+        )
+        segment = ast.get_source_segment(gamepad_source, execute_press)
+        self.assertIn("self._preview_command_pub.publish(msg)", segment)
+        self.assertNotIn("_percep_start_cli", segment)
+        self.assertNotIn("_map_start_cli", segment)
+        lidar_section = app_js[
+            app_js.index("function startLidar()"):
+            app_js.index("function drawLidar()")
+        ]
+        self.assertNotIn("/api/lidar/start", lidar_section)
+        self.assertNotIn("/api/lidar/stop", lidar_section)
 
 
 if __name__ == "__main__":
