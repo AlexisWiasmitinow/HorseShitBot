@@ -1,0 +1,7 @@
+# Optional override for robots with an ODrive connected. The current inspected
+# Jetson did not expose /dev/odrive, so this is deliberately not included by
+# the default hardware launcher.
+services:
+  robot:
+    devices:
+      - ${ODRIVE_DEVICE:-/dev/odrive}:/dev/odrive

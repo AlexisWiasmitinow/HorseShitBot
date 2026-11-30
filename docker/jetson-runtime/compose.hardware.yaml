@@ -1,0 +1,44 @@
+services:
+  robot:
+    runtime: nvidia
+    ipc: host
+    environment:
+      ROBOT_MODE: run
+      ALLOW_HARDWARE_RUNTIME: "yes"
+      ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY:-0}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics
+    group_add:
+      - "${DIALOUT_GID:-20}"
+      - "${VIDEO_GID:-44}"
+      - "${INPUT_GID:-101}"
+      - "${I2C_GID:-116}"
+      - "${GPIO_GID:-999}"
+    devices:
+      # Actual horseshitbot01 stable links and configured buses (2026-11-30).
+      - ${MKS_DEVICE:-/dev/mksbus}:/dev/mksbus
+      - ${LIDAR_DEVICE:-/dev/lidar}:/dev/lidar
+      - ${IMU_DEVICE:-/dev/i2c-7}:/dev/i2c-7
+      - ${TFT_SPI_DEVICE:-/dev/spidev0.0}:/dev/spidev0.0
+      - ${GPIOCHIP0_DEVICE:-/dev/gpiochip0}:/dev/gpiochip0
+      - ${GPIOCHIP1_DEVICE:-/dev/gpiochip1}:/dev/gpiochip1
+    device_cgroup_rules:
+      # RealSense USB, V4L2 and Xbox evdev devices can be hot-plugged.
+      - "c 189:* rmw"
+      - "c 81:* rmw"
+      - "c 13:* rmw"
+    volumes:
+      - ${ROBOT_CONFIG_DIR:-${HOME}/.local/share/horseshitbot-container/config}/params.yaml:/config/params.yaml:ro
+      - ${ROBOT_CONFIG_DIR:-${HOME}/.local/share/horseshitbot-container/config}/battery_modbus.yaml:/opt/horseshitbot/share/horseshitbot/config/battery_modbus.yaml:ro
+      - ${ROBOT_CONFIG_DIR:-${HOME}/.local/share/horseshitbot-container/config}/controller:/home/hsb/.config/horseshitbot
+      - ${ROSBAG_DIR:-${HOME}/rosbags}:/home/hsb/rosbags
+      - ${ROBOT_LOG_DIR:-${HOME}/.local/state/horseshitbot-container/log}:/home/hsb/log
+      - ${CALIBRATION_DIR:-${HOME}/.local/share/horseshitbot-container/calibration}:/data/calibration
+      - ${MODEL_DIR:-${HOME}/models}:/home/hsb/models
+      - ${ROBOT_LOCK_DIR:-${HOME}/.local/state/horseshitbot-container/lock}:/run/lock/horseshitbot
+      - /dev/bus/usb:/dev/bus/usb
+      - /dev/input:/dev/input
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+      - /sys/class/gpio:/sys/class/gpio
+      - /sys/class/power_supply:/sys/class/power_supply:ro
+      - /sys/devices:/sys/devices:ro
