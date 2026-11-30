@@ -4,8 +4,8 @@
 #
 # Usage:
 #   ./scripts/start.sh                  # launch everything
-#   ./scripts/start.sh --no-camera      # skip RealSense (recorders remain)
-#   ./scripts/start.sh --no-mks         # skip shared MKS bus (diagnostic mode)
+#   ./scripts/start.sh --no-camera      # skip RealSense + bag recorder
+#   ./scripts/start.sh --no-mks         # skip MKS bus node (ODrive-only setup)
 #   ./scripts/start.sh --no-lidar       # skip lidar node
 #   ./scripts/start.sh --no-battery     # skip shared-bus battery monitoring
 #   ./scripts/start.sh --drive-only     # just wheel driver + gamepad (no launch file)
@@ -13,44 +13,25 @@
 #
 set -eo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_DIR="$(dirname "$SCRIPT_DIR")"
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/start.sh [OPTIONS]
 
-# ── Source ROS 2 ─────────────────────────────────────────────────
-if [ -f /opt/ros/humble/setup.bash ]; then
-  source /opt/ros/humble/setup.bash
-else
-  echo "ERROR: /opt/ros/humble/setup.bash not found."
-  echo "Install ROS 2 Humble or run:  sudo ./scripts/install.sh"
-  exit 1
-fi
+Options:
+  --no-camera   Skip RealSense
+  --no-mks      Skip the MKS bus node
+  --no-lidar    Skip the LiDAR node
+  --no-battery  Skip shared-bus battery monitoring
+  --drive-only  Launch only the wheel driver and gamepad
+  --rebuild     Build the workspace before launching
+  -h, --help    Show this help and exit
 
-# ── Guard: check for existing instance ────────────────────────────
-EXISTING_PID=$(pgrep -f "ros2 launch horseshitbot|ros2 run horseshitbot" | grep -v "$$" || true)
-if [ -n "$EXISTING_PID" ]; then
-  echo "HorseShitBot is already running (PID: $EXISTING_PID)."
-  echo "  [k] Kill it and restart"
-  echo "  [q] Quit"
-  read -r -n1 -p "> " choice
-  echo ""
-  case "$choice" in
-    k|K)
-      echo "Killing existing instance..."
-      echo "$EXISTING_PID" | xargs kill 2>/dev/null || true
-      sleep 2
-      # Force-kill anything that survived
-      echo "$EXISTING_PID" | xargs kill -9 2>/dev/null || true
-      sleep 1
-      echo "Done."
-      ;;
-    *)
-      echo "Aborted."
-      exit 0
-      ;;
-  esac
-fi
+This script does not implement --dry-run.
+EOF
+}
 
-# ── Parse args ───────────────────────────────────────────────────
+# Validate every argument before sourcing ROS, inspecting/killing processes,
+# building the workspace, or touching hardware.
 ENABLE_CAMERA=true
 ENABLE_MKS=true
 ENABLE_LIDAR=true
@@ -65,8 +46,43 @@ for arg in "$@"; do
     --no-battery)  ENABLE_BATTERY=false ;;
     --drive-only)  DRIVE_ONLY=true ;;
     --rebuild)     FORCE_REBUILD=true ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --dry-run)
+      echo "ERROR: --dry-run is not implemented; no processes were started." >&2
+      exit 2
+      ;;
+    *)
+      echo "ERROR: unknown argument: $arg" >&2
+      usage >&2
+      exit 2
+      ;;
   esac
 done
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+
+# ── Source ROS 2 ─────────────────────────────────────────────────
+if [ -f /opt/ros/humble/setup.bash ]; then
+  source /opt/ros/humble/setup.bash
+else
+  echo "ERROR: /opt/ros/humble/setup.bash not found."
+  echo "Install ROS 2 Humble or run:  sudo ./scripts/install.sh"
+  exit 1
+fi
+
+# ── Guard: fail safely if any robot stack is already running ──────
+EXISTING_PID=$(pgrep -f \
+  "ros2 launch horseshitbot|ros2 run horseshitbot|/install/horseshitbot/lib/horseshitbot/" \
+  || true)
+if [ -n "$EXISTING_PID" ]; then
+  echo "ERROR: HorseShitBot is already running (PID(s): $EXISTING_PID)." >&2
+  echo "Stop the existing stack safely before starting another instance." >&2
+  exit 3
+fi
 
 # ── Build if requested ────────────────────────────────────────────
 if [ "$FORCE_REBUILD" = true ] || [ ! -f "$REPO_DIR/install/setup.bash" ]; then
@@ -107,6 +123,10 @@ if [ "$DRIVE_ONLY" = true ]; then
   wait
 
 else
+  # battery_modbus_node reads through mks_bus_node's shared service; it must
+  # not run without the single MKS serial-bus owner.
+  [ "$ENABLE_MKS" = false ] && ENABLE_BATTERY=false
+
   echo "=== HorseShitBot — Full Launch ==="
   [ "$ENABLE_CAMERA" = false ] && echo "  (camera disabled)"
   [ "$ENABLE_MKS" = false ]    && echo "  (MKS bus disabled)"
@@ -114,10 +134,6 @@ else
   [ "$ENABLE_BATTERY" = false ] && echo "  (battery monitor disabled)"
   echo "  Ctrl+C to stop"
   echo ""
-
-  # Battery polling goes through mks_bus_node; never start a second serial
-  # owner when the shared bus is disabled.
-  [ "$ENABLE_MKS" = false ] && ENABLE_BATTERY=false
 
   ros2 launch horseshitbot robot_launch.py \
     enable_camera:="$ENABLE_CAMERA" \

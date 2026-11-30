@@ -1,5 +1,6 @@
 mks_bus_node:
   ros__parameters:
+    allow_unvalidated_estop_release: true
     port: "/dev/mksbus"
     baud: 19200
     # Per-call Modbus timeout. A normal acknowledged speed write at 19200
@@ -51,6 +52,9 @@ wheel_driver_node:
     # milliseconds; 1.5 s also covers two serial calls at the configured
     # timeout/retry limit when both wheel requests are queued.
     mks_request_timeout_sec: 1.5
+    # Keep motion inhibited unless the MKS release service confirms that both
+    # wheel controllers acknowledged disable, latch clear, zero, and re-enable.
+    estop_release_timeout_sec: 2.0
     # ODrive-specific
     odrive_port: "/dev/odrive"
     odrive_baud: 115200

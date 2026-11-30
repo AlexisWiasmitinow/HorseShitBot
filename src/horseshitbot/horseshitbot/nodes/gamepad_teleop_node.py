@@ -20,6 +20,11 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 from horseshitbot_interfaces.srv import SwitchBackend
+from ..drivers.gamepad_safety import (
+    RecorderToggleTracker,
+    ResumeHoldGate,
+    find_repo_controller_config,
+)
 
 try:
     import evdev
@@ -47,12 +52,7 @@ _CONFIG_FILE = _CONFIG_DIR / "controller_config.json"
 
 
 def _find_repo_config() -> Path | None:
-    p = Path(__file__).resolve()
-    for parent in p.parents:
-        candidate = parent / "src" / "horseshitbot" / "config" / "controller_config.json"
-        if (parent / ".git").is_dir() and (parent / "src" / "horseshitbot").is_dir():
-            return candidate
-    return None
+    return find_repo_controller_config(Path(__file__))
 
 
 _REPO_CONFIG_FILE = _find_repo_config()
@@ -69,27 +69,28 @@ BUTTON_NAMES = [
 ]
 
 DEFAULT_BUTTON_MAP: dict[str, str] = {
-    "A": "e_stop",
-    "B": "stop_wheels",
+    "A": "perception_bag_recording",
+    "B": "mapping_bag_recording",
     "X": "stop_actuators",
     "Y": "stop_wheels",
-    "LB": "bin_door",
+    "LB": "lift_up",
     "RB": "brush",
-    "LT": "none",
-    "RT": "none",
-    "L3": "e_stop",
+    "LT": "lift_down",
+    "RT": "resume_estop",
+    "L3": "none",
     "R3": "e_stop",
-    "D-Pad Up": "lift_up",
-    "D-Pad Down": "lift_down",
-    "D-Pad Left": "mapping_bag_recording",
-    "D-Pad Right": "none",
-    "Options": "perception_bag_recording",
+    "D-Pad Up": "bin_door",
+    "D-Pad Down": "none",
+    "D-Pad Left": "toggle_camera_preview",
+    "D-Pad Right": "toggle_lidar_preview",
+    "Options": "none",
     "Menu": "reference_all",
     "Logo": "toggle_controls",
 }
 
 AVAILABLE_ACTIONS: dict[str, str] = {
     "e_stop": "E-STOP (fast stop)",
+    "resume_estop": "Resume E-STOP (hold 1.5 s)",
     "stop_wheels": "Stop wheels (gentle)",
     "stop_actuators": "Stop all actuators",
     "brush": "Brush deploy (hold)",
@@ -99,6 +100,8 @@ AVAILABLE_ACTIONS: dict[str, str] = {
     "reference_all": "Reference all actuators",
     "perception_bag_recording": "Perception bag recording",
     "mapping_bag_recording": "Mapping bag recording",
+    "toggle_camera_preview": "Toggle camera web preview",
+    "toggle_lidar_preview": "Toggle LiDAR web preview",
     "toggle_controls": "Toggle TFT controls",
     "none": "Unassigned",
 }
@@ -205,6 +208,9 @@ class GamepadTeleopNode(Node):
         self._cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
         self._gamepad_status_pub = self.create_publisher(String, "/gamepad/status", 10)
         self._gamepad_btn_pub = self.create_publisher(String, "/gamepad/button", 10)
+        self._preview_command_pub = self.create_publisher(
+            String, "/gamepad/preview_command", 10
+        )
         self._lift_pub = self.create_publisher(String, "/lift/command", 10)
         self._brush_pub = self.create_publisher(String, "/brush/command", 10)
         self._bin_door_pub = self.create_publisher(String, "/bin_door/command", 10)
@@ -212,6 +218,7 @@ class GamepadTeleopNode(Node):
         # Service clients
         self._stop_fast_cli = self.create_client(Trigger, "/wheel_driver_node/stop_fast")
         self._stop_cli = self.create_client(Trigger, "/wheel_driver_node/stop")
+        self._resume_cli = self.create_client(Trigger, "/wheel_driver_node/resume")
         self._switch_cli = self.create_client(SwitchBackend, "/wheel_driver_node/switch_backend")
         self._percep_start_cli = self.create_client(Trigger, "/perception_recorder/start_recording")
         self._percep_stop_cli = self.create_client(Trigger, "/perception_recorder/stop_recording")
@@ -225,8 +232,10 @@ class GamepadTeleopNode(Node):
         self._raxis_x = 0.0
         self._raxis_y = 0.0
         self._connected = False
-        self._is_percep_recording = False
-        self._is_map_recording = False
+        self._recorders = RecorderToggleTracker()
+        self._wheel_status: dict[str, object] | None = None
+        self._wheel_status_at: float | None = None
+        self._resume_hold = ResumeHoldGate()
         self._active_inputs: set[str] = set()
         self._button_map: dict[str, str] = _load_config_file()
         self._lock = threading.Lock()
@@ -247,6 +256,21 @@ class GamepadTeleopNode(Node):
         self._bt_poller.start()
 
         self.create_subscription(String, "/gamepad/config", self._cb_config, 10)
+        self.create_subscription(
+            String, "/wheel_status", self._cb_wheel_status, 10
+        )
+        self.create_subscription(
+            String,
+            "/perception_recorder/status",
+            lambda msg: self._cb_recorder_status("perception", msg),
+            10,
+        )
+        self.create_subscription(
+            String,
+            "/mapping_recorder/status",
+            lambda msg: self._cb_recorder_status("mapping", msg),
+            10,
+        )
 
         if not _HAS_EVDEV:
             self.get_logger().error("evdev not installed — gamepad disabled")
@@ -288,6 +312,7 @@ class GamepadTeleopNode(Node):
             cfg = json.loads(msg.data)
             with self._lock:
                 self._button_map = cfg.get("buttons", self._button_map)
+                self._resume_hold.cancel()
             self.get_logger().info("Controller config updated via topic")
         except Exception as e:
             self.get_logger().warn(f"Invalid config message: {e}")
@@ -385,6 +410,7 @@ class GamepadTeleopNode(Node):
             self._dpad_x = None
             self._lt_pressed = False
             self._rt_pressed = False
+            self._resume_hold.cancel()
             self._cmd_vel_pub.publish(Twist())
 
         if was_connected:
@@ -513,6 +539,9 @@ class GamepadTeleopNode(Node):
     def _execute_press(self, action: str):
         if action == "e_stop":
             self._call_trigger(self._stop_fast_cli)
+        elif action == "resume_estop":
+            with self._lock:
+                self._resume_hold.press(time.monotonic())
         elif action == "stop_wheels":
             self._call_trigger(self._stop_cli)
         elif action == "stop_actuators":
@@ -545,13 +574,20 @@ class GamepadTeleopNode(Node):
             self._toggle_recording("perception")
         elif action == "mapping_bag_recording":
             self._toggle_recording("mapping")
+        elif action in ("toggle_camera_preview", "toggle_lidar_preview"):
+            msg = String()
+            msg.data = action
+            self._preview_command_pub.publish(msg)
         elif action == "toggle_controls":
             msg = String()
             msg.data = "home"
             self._gamepad_btn_pub.publish(msg)
 
     def _execute_release(self, action: str):
-        if action == "brush":
+        if action == "resume_estop":
+            with self._lock:
+                self._resume_hold.cancel()
+        elif action == "brush":
             msg = String()
             msg.data = "stop"
             self._brush_pub.publish(msg)
@@ -566,6 +602,36 @@ class GamepadTeleopNode(Node):
 
     # ── helpers ───────────────────────────────────────────────────────
 
+    def _cb_wheel_status(self, msg: String):
+        try:
+            status = json.loads(msg.data)
+        except (TypeError, json.JSONDecodeError):
+            return
+        if not isinstance(status, dict):
+            return
+        with self._lock:
+            self._wheel_status = status
+            self._wheel_status_at = time.monotonic()
+
+    def _cb_recorder_status(self, profile: str, msg: String):
+        try:
+            status = json.loads(msg.data)
+        except (TypeError, json.JSONDecodeError):
+            return
+        if not isinstance(status, dict) or not isinstance(
+            status.get("recording"), bool
+        ):
+            return
+        with self._lock:
+            confirmed = self._recorders.update_status(
+                profile, status["recording"]
+            )
+        if confirmed:
+            state = "started" if status["recording"] else "stopped"
+            self.get_logger().info(
+                f"{profile.title()} recording {state} (status confirmed)"
+            )
+
     def _apply_deadzone(self, val: float) -> float:
         if abs(val) < self._deadzone:
             return 0.0
@@ -574,6 +640,34 @@ class GamepadTeleopNode(Node):
 
     def _publish_cmd_vel(self):
         with self._lock:
+            now = time.monotonic()
+            sticks_neutral = all(
+                axis == 0.0
+                for axis in (
+                    self._axis_x,
+                    self._axis_y,
+                    self._raxis_x,
+                    self._raxis_y,
+                )
+            )
+            resume = self._resume_hold.evaluate(
+                now,
+                sticks_neutral=sticks_neutral,
+                wheel_status=self._wheel_status,
+                wheel_status_at=self._wheel_status_at,
+            )
+            if resume.ready:
+                # The wheel driver's Resume service performs the acknowledged
+                # two-controller recovery and remains fail-closed. Axes are
+                # verified neutral while this lock is held, so no stale motion
+                # command can race ahead of this request.
+                self._call_trigger(self._resume_cli)
+            elif resume.reason:
+                self.get_logger().warning(
+                    f"Resume E-STOP request rejected: {resume.reason}; "
+                    "release and hold again"
+                )
+
             x = self._axis_x
             y = self._axis_y
             active = sorted(self._active_inputs)
@@ -618,21 +712,64 @@ class GamepadTeleopNode(Node):
         self._switch_cli.call_async(req)
 
     def _toggle_recording(self, profile: str = "perception"):
-        if profile == "mapping":
-            if self._is_map_recording:
-                self._call_trigger(self._map_stop_cli)
-            else:
-                self._call_trigger(self._map_start_cli)
-            self._is_map_recording = not self._is_map_recording
-            state = "started" if self._is_map_recording else "stopped"
+        clients = {
+            "perception": (self._percep_start_cli, self._percep_stop_cli),
+            "mapping": (self._map_start_cli, self._map_stop_cli),
+        }
+        start_client, stop_client = clients[profile]
+
+        with self._lock:
+            if self._recorders.pending(profile) is not None:
+                self.get_logger().warning(
+                    f"{profile.title()} recording request already pending"
+                )
+                return
+            current = self._recorders.recording(profile)
+            if current is None:
+                self.get_logger().warning(
+                    f"{profile.title()} recorder status unavailable; toggle ignored"
+                )
+                return
+            client = stop_client if current else start_client
+            if not client.service_is_ready():
+                self.get_logger().warning(
+                    f"Service {client.srv_name} not ready; toggle ignored"
+                )
+                return
+            requested = self._recorders.begin_toggle(profile)
+
+        if requested is None:
+            return
+        operation = "start" if requested else "stop"
+        self.get_logger().info(
+            f"Requesting {operation} for {profile} recording"
+        )
+        future = client.call_async(Trigger.Request())
+        future.add_done_callback(
+            lambda completed, p=profile, op=operation:
+            self._recording_request_done(p, op, completed)
+        )
+
+    def _recording_request_done(self, profile: str, operation: str, future):
+        try:
+            response = future.result()
+            success = bool(response and response.success)
+            message = response.message if response else "empty response"
+        except Exception as exc:
+            success = False
+            message = str(exc)
+
+        with self._lock:
+            self._recorders.acknowledge(profile, success)
+        if success:
+            self.get_logger().info(
+                f"{profile.title()} recording {operation} acknowledged; "
+                "waiting for recorder status"
+            )
         else:
-            if self._is_percep_recording:
-                self._call_trigger(self._percep_stop_cli)
-            else:
-                self._call_trigger(self._percep_start_cli)
-            self._is_percep_recording = not self._is_percep_recording
-            state = "started" if self._is_percep_recording else "stopped"
-        self.get_logger().info(f"{profile.title()} recording {state} (gamepad)")
+            self.get_logger().error(
+                f"{profile.title()} recording {operation} failed: {message}"
+            )
 
 
 def main(args=None):

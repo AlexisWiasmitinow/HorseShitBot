@@ -207,12 +207,33 @@ function connectWs() {
       const data = JSON.parse(evt.data);
       dashboardRuntime.telemetryLastSeenAt = Date.now();
       dashboardRuntime.telemetryConnected = true;
+      handlePreviewCommands(data.preview_commands);
       updateDashboard(data);
       lastGamepad = data.gamepad || {};
       activeInputs = lastGamepad.active_inputs || [];
       updateCtrlHighlights();
-    } catch (e) { /* ignore */ }
+    } catch (e) { reportTelemetryError('update', e); }
   };
+}
+
+function handlePreviewCommands(commands) {
+  if (!Array.isArray(commands)) return;
+  for (const command of commands) {
+    if (command?.action === "toggle_camera_preview") toggleCamera();
+    else if (command?.action === "toggle_lidar_preview") toggleLidar();
+  }
+}
+
+// Telemetry arrives 10x per second, so log each distinct failure only once;
+// silently swallowing these previously hid a ReferenceError that stopped
+// every dashboard update.
+const _reportedTelemetryErrors = new Set();
+
+function reportTelemetryError(stage, error) {
+  const key = `${stage}: ${error && error.message ? error.message : error}`;
+  if (_reportedTelemetryErrors.has(key)) return;
+  _reportedTelemetryErrors.add(key);
+  console.error(`Dashboard telemetry ${stage} failed:`, error);
 }
 
 // ─── Dashboard ───────────────────────────────────────────────────
@@ -236,12 +257,26 @@ function updateDashboard(data) {
 
   const estopBanner = document.getElementById("estop-banner");
   if (estopBanner) estopBanner.style.display = w.estopped ? "flex" : "none";
+  const estopText = document.getElementById("estop-banner-text");
+  const estopResume = document.getElementById("estop-resume-btn");
+  if (estopText) {
+    estopText.textContent = w.estop_release_pending
+      ? "E-STOP RELEASE REQUESTED — awaiting hardware acknowledgement"
+      : w.estop_release_error
+        ? `E-STOP ACTIVE — release failed: ${w.estop_release_error}`
+        : "E-STOP ACTIVE — release requires confirmed hardware acknowledgement";
+  }
+  if (estopResume) {
+    estopResume.disabled = !!w.estop_release_pending;
+    estopResume.textContent = w.estop_release_pending ? "Releasing…" : "Resume";
+  }
   const card = document.getElementById("card-wheels");
   if (card) card.classList.toggle("estopped", !!w.estopped);
   const wErr = document.getElementById("w-error");
   if (wErr) {
-    if (w.error) {
-      wErr.textContent = w.error;
+    const wheelError = w.estop_release_error || w.error;
+    if (wheelError) {
+      wErr.textContent = wheelError;
       wErr.style.color = "var(--err)";
     } else {
       wErr.textContent = "None";
@@ -655,6 +690,12 @@ async function loadCtrlConfig() {
     renderCtrlTable();
     if (loading) loading.style.display = "none";
     if (table) table.style.display = "";
+    if (ctrlConfig.migration_required) {
+      showCtrlMsg(
+        "Saved controller assignments use an older format. They remain unchanged; review them and Save, or use Reset to defaults with confirmation.",
+        "warn"
+      );
+    }
   } catch (e) {
     console.error("Failed to load controller config:", e);
     if (loading) loading.textContent = "Failed to load config: " + e.message;
@@ -785,6 +826,8 @@ async function saveCtrlConfig() {
     const result = await resp.json();
     if (result.success) {
       ctrlConfig.buttons = result.buttons;
+      ctrlConfig.config_version = ctrlConfig.current_config_version;
+      ctrlConfig.migration_required = false;
       showCtrlMsg("Saved! Config applied to controller.", "ok");
     } else {
       showCtrlMsg("Save failed.", "err");
@@ -822,13 +865,29 @@ async function saveCtrlDefaults() {
 
 async function resetCtrlConfig() {
   if (!ctrlConfig) return;
-  const defaults = ctrlConfig.defaults || {};
-  const buttons = ctrlConfig.button_names || [];
-  for (const btn of buttons) {
-    const sel = document.getElementById(`ctrl-sel-${btn}`);
-    if (sel && defaults[btn]) sel.value = defaults[btn];
+  const confirmed = window.confirm(
+    "Reset and save the controller defaults? This will overwrite your saved custom button assignments."
+  );
+  if (!confirmed) return;
+
+  try {
+    const resp = await fetch("/api/controller-config/reset", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirmed: true }),
+    });
+    const result = await resp.json();
+    if (!resp.ok || !result.success) {
+      throw new Error(result.message || "Reset failed");
+    }
+    ctrlConfig.buttons = result.buttons;
+    ctrlConfig.config_version = result.config_version;
+    ctrlConfig.migration_required = false;
+    renderCtrlTable();
+    showCtrlMsg("Defaults restored, saved, and applied to the controller.", "ok");
+  } catch (e) {
+    showCtrlMsg("Reset failed: " + e.message, "err");
   }
-  showCtrlMsg("Defaults restored (not saved yet — click Save to apply).", "warn");
 }
 
 function showCtrlMsg(text, type) {
@@ -1762,17 +1821,7 @@ let lidarScanning = false;
 let lidarPoints = [];
 let lidarAnimFrame = null;
 
-async function startLidar() {
-  try {
-    const resp = await fetch("/api/lidar/start", { method: "POST" });
-    const r = await resp.json();
-    if (!r.success) {
-      const el = document.getElementById("lidar-status");
-      if (el) { el.textContent = r.message || "Failed"; el.className = "lidar-status err"; }
-      return;
-    }
-  } catch (e) { console.error("Lidar start failed:", e); return; }
-
+function startLidar() {
   lidarScanning = true;
   document.getElementById("lidar-toggle").innerHTML = '<span class="button-play">■</span> Stop Preview';
   document.getElementById("lidar-toggle").className = "danger compact preview-toggle";
@@ -1782,9 +1831,7 @@ async function startLidar() {
   syncDashboardSensorControls();
 }
 
-async function stopLidar() {
-  try { await fetch("/api/lidar/stop", { method: "POST" }); } catch (e) { /* ignore */ }
-
+function stopLidar() {
   lidarScanning = false;
   lidarPoints = [];
   document.getElementById("lidar-toggle").innerHTML = '<span class="button-play">▶</span> Start Preview';
@@ -3630,9 +3677,21 @@ async function sidebarWheelCommand(action) {
 }
 
 async function resumeEstop() {
-  // /wheel_driver_node/stop is the action that clears the e-stop flag
-  // (gentle stop + recovery, see _srv_stop in wheel_driver_node.py).
-  await cmd("wheel_driver_node", "stop");
+  const button = document.getElementById("estop-resume-btn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Requesting…";
+  }
+  try {
+    const result = await cmd("wheel_driver_node", "resume");
+    if (button && result.pending) button.textContent = "Releasing…";
+  } catch (error) {
+    console.error("E-stop release request failed:", error);
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Retry resume";
+    }
+  }
 }
 
 async function switchBackend() {

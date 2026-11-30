@@ -21,10 +21,48 @@ class ModbusBusBusy(RuntimeError):
     """A low-priority read cannot start without delaying a motor transaction."""
 
 
+class MksEmergencyStopReleaseUnsupported(RuntimeError):
+    """The installed controller has no verified automatic e-stop release."""
+
+
+def release_emergency_stops(
+    bus,
+    motor_ids: list[int],
+    *,
+    allow_unvalidated: bool = False,
+) -> list[str]:
+    """Attempt every requested release and return per-motor failures.
+
+    This aggregation is intentionally independent of the release protocol so
+    one controller failure cannot be hidden by another controller succeeding.
+    """
+    failures = []
+    for motor_id in motor_ids:
+        try:
+            bus.release_emergency_stop(
+                int(motor_id),
+                allow_unvalidated=allow_unvalidated,
+            )
+        except Exception as exc:
+            failures.append(f"{int(motor_id)}:{exc}")
+    if failures:
+        # A partial release must not leave one controller enabled while the
+        # other controller and the software state remain latched.
+        for motor_id in motor_ids:
+            try:
+                bus.set_enable(int(motor_id), False)
+            except Exception as exc:
+                failures.append(
+                    f"{int(motor_id)}:fail-closed disable failed: {exc}"
+                )
+    return failures
+
+
 REG_WORKMODE = 0x0082
 REG_RUN_CURRENT = 0x0083
 REG_MICROSTEPS = 0x0084
 REG_HOLD_CURRENT_PCT = 0x009B
+REG_MOTOR_STATUS = 0x00F1
 REG_ENABLE = 0x00F3
 REG_POS_REL = 0x00F4   # mode 2: relative move by encoder coordinate
 REG_POS_ABS = 0x00F5   # mode 3: absolute move by encoder coordinate
@@ -32,6 +70,8 @@ REG_SPEED = 0x00F6
 REG_EMERGENCY_STOP = 0x00F7  # MKS manual 8.3.1: write 1 to stop the motor instantly
 REG_AXIS_ZERO = 0x0092
 REG_RELEASE_PROTECT = 0x003D
+
+MOTOR_STATUS_STOPPED = 1
 
 MODE_SR_OPEN = 3
 MODE_SR_CLOSE = 4
@@ -77,8 +117,13 @@ def validate_modbus_response(
                 f"{err_ctx}: expected {expected_registers} registers, "
                 f"received {len(registers)}"
             )
-    if expected_address is not None and getattr(response, "address", None) != expected_address:
-        raise RuntimeError(f"{err_ctx}: write response address mismatch")
+    if expected_address is not None:
+        actual_address = getattr(response, "address", None)
+        if actual_address != expected_address:
+            raise RuntimeError(
+                f"{err_ctx}: write response address mismatch "
+                f"(expected=0x{expected_address:04X}, actual={actual_address!r})"
+            )
     if expected_value is not None:
         missing = object()
         echoed_value = getattr(response, "value", missing)
@@ -90,7 +135,10 @@ def validate_modbus_response(
                 )
             echoed_value = registers[0]
         if echoed_value != expected_value:
-            raise RuntimeError(f"{err_ctx}: write response value mismatch")
+            raise RuntimeError(
+                f"{err_ctx}: write response value mismatch "
+                f"(expected={expected_value!r}, actual={echoed_value!r})"
+            )
     if (
         expected_write_count is not None
         and getattr(response, "count", None) != expected_write_count
@@ -99,7 +147,11 @@ def validate_modbus_response(
             and getattr(response, "count", None) == 0
         )
     ):
-        raise RuntimeError(f"{err_ctx}: write response count mismatch")
+        actual_count = getattr(response, "count", None)
+        raise RuntimeError(
+            f"{err_ctx}: write response count mismatch "
+            f"(expected={expected_write_count!r}, actual={actual_count!r})"
+        )
     return response
 
 
@@ -415,28 +467,72 @@ class MksBus:
         """Slam the motor to a halt instantly. Per MKS manual 8.3.1, this
         bypasses the acc ramp — the motor stops regardless of current RPM.
         The manual warns that doing this above 1000 RPM is mechanically
-        stressful, but for e-stop that's the price we pay.
-
-        IMPORTANT: writing REG_EMERGENCY_STOP=1 latches the motor in a
-        stopped state. The controller will keep ACKing Modbus writes but
-        will ignore further set_speed commands until the latch is cleared
-        — see release_emergency_stop()."""
+        stressful, but for e-stop that's the price we pay."""
         self.write_reg(unit_id, REG_EMERGENCY_STOP, 1)
 
-    def release_emergency_stop(self, unit_id: int):
-        """Clear the latch left behind by emergency_stop(). The MKS
-        controller doesn't react to a fresh REG_SPEED write after F7 was
-        triggered, so we explicitly toggle REG_ENABLE off → on. We also
-        opportunistically write 0 to F7 in case some firmware revisions
-        accept that as a release. The encoder zero is preserved (unlike
-        clear_error_state which also calls axis_zero)."""
+    def get_motor_status(self, unit_id: int) -> int:
+        """Return the documented low-byte F1 motor status."""
+        registers = self.read_input_regs(unit_id, REG_MOTOR_STATUS, 1)
+        return int(registers[0]) & 0xFF
+
+    def release_emergency_stop(
+        self,
+        unit_id: int,
+        *,
+        allow_unvalidated: bool = False,
+        verify_timeout: float = 0.5,
+        poll_interval: float = 0.05,
+    ):
+        """Run the earlier enable-cycle with acknowledgements and zeroing.
+
+        MKS documents acknowledged ``F3=0/1`` motor disable/enable and
+        ``F1=1`` as "motor stop". Repository history and onsite experience
+        indicate that an enable cycle cleared the F7 stop on these motors.
+        The manual does not explicitly define this as F7 recovery, however,
+        so normal operation must leave ``allow_unvalidated`` false until a
+        supervised physical test validates the installed firmware.
+
+        No ``F7=0`` or controller restart is attempted. A zero-speed command
+        is acknowledged while disabled before re-enable. Any error or status
+        other than verified stop triggers a best-effort fail-closed disable.
+        """
+        if not allow_unvalidated:
+            raise MksEmergencyStopReleaseUnsupported(
+                f"motor {unit_id}: acknowledged enable-cycle release awaits "
+                "supervised validation for the installed MKS firmware"
+            )
+        if verify_timeout <= 0.0:
+            raise ValueError("verify_timeout must be positive")
+        if poll_interval <= 0.0:
+            raise ValueError("poll_interval must be positive")
+
         try:
-            self.write_reg(unit_id, REG_EMERGENCY_STOP, 0)
-        except Exception:
-            pass
-        self.set_enable(unit_id, False)
-        time.sleep(0.05)
-        self.set_enable(unit_id, True)
+            self.set_enable(unit_id, False)
+            time.sleep(0.05)
+            self.set_speed_signed(unit_id, 0.0, acc=0)
+            self.set_enable(unit_id, True)
+
+            deadline = time.monotonic() + verify_timeout
+            last_status = None
+            while True:
+                last_status = self.get_motor_status(unit_id)
+                if last_status == MOTOR_STATUS_STOPPED:
+                    return
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"motor {unit_id}: F1 stop verification timed out "
+                        f"(expected={MOTOR_STATUS_STOPPED}, actual={last_status})"
+                    )
+                time.sleep(poll_interval)
+        except Exception as release_error:
+            try:
+                self.set_enable(unit_id, False)
+            except Exception as disable_error:
+                raise RuntimeError(
+                    f"{release_error}; fail-closed disable failed: "
+                    f"{disable_error}"
+                ) from None
+            raise
 
     def axis_zero(self, unit_id: int):
         self.write_reg(unit_id, REG_AXIS_ZERO, 1)
