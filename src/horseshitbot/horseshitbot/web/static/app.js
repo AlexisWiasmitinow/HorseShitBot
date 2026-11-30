@@ -1,9 +1,3 @@
-// Injected by the server into index.html together with ?v= asset URLs.
-const FRONTEND_VERSION =
-  document.querySelector('meta[name="hsb-frontend-version"]')?.content || "unversioned";
-window.HSB_FRONTEND_VERSION = FRONTEND_VERSION;
-console.info(`HorseShitBot dashboard frontend ${FRONTEND_VERSION}`);
-
 const STATE_NAMES = ["IDLE", "REFERENCING", "REFERENCED", "MOVING_OPEN", "MOVING_CLOSE", "ERROR"];
 const STATE_CLASSES = ["state-idle", "state-ref", "state-ref", "state-moving", "state-moving", "state-error"];
 const DEFAULT_METERS_PER_MOTOR_TURN = (16 / 52) * 0.420;
@@ -35,6 +29,7 @@ function updateCurrent(side, amps, limit) {
 }
 
 let ws = null;
+let wsReconnectTimer = null;  // at most one pending reconnect at a time
 let ctrlConfig = null;   // fetched from server
 let activeInputs = [];    // live from WebSocket
 let lastGamepad = {};     // last gamepad status from WS
@@ -165,48 +160,59 @@ function applyOptimisticRecorderState(profile, recording) {
 // ─── WebSocket ───────────────────────────────────────────────────
 
 function connectWs() {
+  // A socket that is already connecting or open still owns the badge, so
+  // opening a second one would leave two sets of handlers fighting over it.
+  if (wsReconnectTimer !== null) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
+
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(`${proto}//${location.host}/ws`);
+  // Keep a local handle: `ws` may point at a newer socket by the time these
+  // handlers fire, and only the current socket may touch shared state.
+  const sock = new WebSocket(`${proto}//${location.host}/ws`);
+  ws = sock;
 
   const badge = document.getElementById("ws-status");
   const badgeText = badge?.querySelector(".connection-text");
 
-  ws.onopen = () => {
+  sock.onopen = () => {
+    if (sock !== ws) return;
     if (badgeText) badgeText.textContent = "Connected";
     else if (badge) badge.textContent = "Connected";
     badge?.classList.add("connected");
     updateDashboardConnection(true);
   };
 
-  ws.onclose = () => {
+  sock.onclose = () => {
+    if (sock !== ws) return;
     if (badgeText) badgeText.textContent = "Disconnected";
     else if (badge) badge.textContent = "Disconnected";
     badge?.classList.remove("connected");
     updateDashboardConnection(false);
-    setTimeout(connectWs, 2000);
+    if (wsReconnectTimer === null) {
+      wsReconnectTimer = setTimeout(() => {
+        wsReconnectTimer = null;
+        connectWs();
+      }, 2000);
+    }
   };
 
-  ws.onerror = () => ws.close();
+  sock.onerror = () => sock.close();
 
-  ws.onmessage = (evt) => {
-    let data;
+  sock.onmessage = (evt) => {
+    if (sock !== ws) return;
     try {
-      data = JSON.parse(evt.data);
-    } catch (e) {
-      reportTelemetryError("parse", e);
-      return;
-    }
-    dashboardRuntime.telemetryLastSeenAt = Date.now();
-    dashboardRuntime.telemetryConnected = true;
-    try {
+      const data = JSON.parse(evt.data);
+      dashboardRuntime.telemetryLastSeenAt = Date.now();
+      dashboardRuntime.telemetryConnected = true;
       handlePreviewCommands(data.preview_commands);
       updateDashboard(data);
       lastGamepad = data.gamepad || {};
       activeInputs = lastGamepad.active_inputs || [];
       updateCtrlHighlights();
-    } catch (e) {
-      reportTelemetryError("update", e);
-    }
+    } catch (e) { reportTelemetryError('update', e); }
   };
 }
 
@@ -345,14 +351,14 @@ function updateDashboard(data) {
             `<label class="motor-field">` +
               `<span>Run current</span>` +
               `<span class="motor-input-wrap">` +
-                `<input type="number" id="hw-m${id}-run" class="motor-cur-input" min="10" max="5200" step="100" oninput="_motorDirty[${id}]=true">` +
+                `<input type="number" id="hw-m${id}-run" class="motor-cur-input" min="10" max="5200" step="100" oninput="_motorEdited(${id})">` +
                 `<small>mA</small>` +
               `</span>` +
             `</label>` +
             `<label class="motor-field">` +
               `<span>Hold current</span>` +
               `<span class="motor-input-wrap">` +
-                `<input type="number" id="hw-m${id}-hold" class="motor-cur-input" min="10" max="100" step="10" oninput="_motorDirty[${id}]=true">` +
+                `<input type="number" id="hw-m${id}-hold" class="motor-cur-input" min="10" max="100" step="10" oninput="_motorEdited(${id})">` +
                 `<small>%</small>` +
               `</span>` +
             `</label>` +
@@ -367,6 +373,7 @@ function updateDashboard(data) {
       }
       const runInput = document.getElementById("hw-m" + id + "-run");
       const holdInput = document.getElementById("hw-m" + id + "-hold");
+      _settleMotorWrite(id, mi);
       if (!_motorDirty[id]) {
         if (runInput && mi.run_current_ma != null)
           runInput.value = mi.run_current_ma;
@@ -2242,8 +2249,6 @@ const dashboardRuntime = {
   systemMetrics: {},
   systemHealthLastSuccess: 0,
   systemHealthError: "",
-  powerStatus: null,
-  powerStatusAt: 0,
   lastData: null,
   bagStatsLoadedAt: 0,
 };
@@ -2555,6 +2560,73 @@ function dashboardProgress(id, value, max = 100) {
     : "0%";
 }
 
+// Fallbacks match battery_modbus.yaml. Newer payloads may publish thresholds,
+// but the current node reports low/critical booleans instead.
+const BATTERY_LOW_V = 22.0;
+const BATTERY_CRITICAL_V = 21.0;
+const BATTERY_FULL_V = 28.0;
+
+const BATTERY_STATE_LABELS = {
+  normal: "Normal",
+  low: "Low battery",
+  critical: "Critical",
+};
+
+function batterySummary(batteryData) {
+  const source = batteryData || {};
+  const voltage = dashboardNumber(source.voltage);
+  const low = dashboardNumber(source.low_voltage);
+  const critical = dashboardNumber(source.critical_voltage);
+  const lowThreshold = low == null ? BATTERY_LOW_V : low;
+  const criticalThreshold = critical == null ? BATTERY_CRITICAL_V : critical;
+
+  let state = null;
+  if (typeof source.state === "string" && source.state) {
+    state = source.state;
+  } else if (source.critical === true) {
+    state = "critical";
+  } else if (source.low === true) {
+    state = "low";
+  } else if (voltage != null) {
+    state =
+      voltage <= criticalThreshold
+        ? "critical"
+        : voltage <= lowThreshold ? "low" : "normal";
+  }
+
+  return {
+    voltage,
+    state,
+    label: state ? BATTERY_STATE_LABELS[state] || state : null,
+    lowThreshold,
+    criticalThreshold,
+    criticalForSec: dashboardNumber(source.critical_for_sec),
+    criticalHoldSec: dashboardNumber(source.critical_hold_sec),
+    shutdownEnabled: source.shutdown_enabled === true,
+    shutdownRequested: source.shutdown_requested === true,
+    raw: dashboardNumber(source.raw),
+    // Percentage of the usable pack range, so the bar empties at the
+    // critical threshold instead of at 0 V.
+    charge:
+      voltage == null
+        ? null
+        : Math.max(
+            0,
+            Math.min(
+              100,
+              ((voltage - criticalThreshold) /
+                (BATTERY_FULL_V - criticalThreshold)) * 100
+            )
+          ),
+  };
+}
+
+function batteryStateColor(state) {
+  if (state === "critical") return "var(--red)";
+  if (state === "low") return "var(--dashboard-orange)";
+  return "";
+}
+
 function dashboardSparkline(id, history, value) {
   if (Number.isFinite(value)) {
     history.push(Math.max(0, Math.min(100, value)));
@@ -2700,163 +2772,6 @@ async function pollSystemHealth() {
   }
 }
 
-// An open tab keeps running the code it loaded; tell the user when the robot
-// now serves a different frontend instead of failing silently.
-async function checkFrontendVersion() {
-  const label = document.getElementById("sidebar-frontend-version");
-  let served = null;
-  try {
-    const response = await fetch("/api/frontend-version", { cache: "no-store" });
-    if (response.ok) served = (await response.json()).version;
-  } catch (error) {
-    return;
-  }
-  const outdated = Boolean(served) && served !== FRONTEND_VERSION;
-  if (label) {
-    label.textContent = outdated
-      ? `${FRONTEND_VERSION} · outdated, reload (robot: ${served})`
-      : FRONTEND_VERSION;
-    label.style.color = outdated ? "var(--red)" : "";
-  }
-  let banner = document.getElementById("frontend-outdated-banner");
-  if (outdated && !banner) {
-    console.warn(`Dashboard frontend ${FRONTEND_VERSION} is outdated; robot serves ${served}.`);
-    banner = document.createElement("div");
-    banner.id = "frontend-outdated-banner";
-    banner.style.cssText =
-      "position:fixed;top:0;left:0;right:0;z-index:10000;padding:8px 16px;" +
-      "background:var(--red, #c62828);color:#fff;font-weight:600;text-align:center;cursor:pointer";
-    banner.textContent = "Dashboard code on the robot was updated. Click to reload this page.";
-    banner.onclick = () => location.reload();
-    document.body.appendChild(banner);
-  } else if (!outdated && banner) {
-    banner.remove();
-  }
-}
-
-const POWER_REST_MAX_AGE_MS = 6000;
-// /ws counts as live only while messages keep arriving, not merely while the
-// socket is open (an open socket can still be waiting for its first packet).
-const TELEMETRY_LIVE_MAX_AGE_MS = 3000;
-
-function telemetryIsLive() {
-  return (
-    ws?.readyState === WebSocket.OPEN &&
-    Date.now() - dashboardRuntime.telemetryLastSeenAt <= TELEMETRY_LIVE_MAX_AGE_MS
-  );
-}
-
-async function pollPowerStatus() {
-  try {
-    const response = await fetch("/api/power-status", { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    dashboardRuntime.powerStatus = await response.json();
-    dashboardRuntime.powerStatusAt = Date.now();
-  } catch (error) {
-    return;
-  }
-  // Without live /ws messages nothing else re-renders the power card.
-  if (!telemetryIsLive()) {
-    renderPowerTelemetry(dashboardPower(dashboardRuntime.lastData || {}));
-  }
-}
-
-// The backend already converts BatteryState's 0..1 fraction to 0..100;
-// never rescale here.
-function freshBatteryPercent(battery, receivedAt) {
-  if (!battery || battery.available !== true || !receivedAt) return null;
-  const percent = dashboardNumber(battery.percent);
-  const age = dashboardNumber(battery.age_sec);
-  const staleAfter = dashboardNumber(battery.stale_after_sec);
-  if (percent == null || age == null || staleAfter == null) return null;
-  return age + (Date.now() - receivedAt) / 1000 <= staleAfter ? percent : null;
-}
-
-// Live WebSocket telemetry first; /api/power-status only while /ws is not
-// delivering. Drive-bus voltage and currents are shown only when reported.
-function dashboardPower(data) {
-  const wheel = data.wheel_status || {};
-  const live = telemetryIsLive();
-  const rest = dashboardRuntime.powerStatus;
-  const restFresh =
-    Boolean(rest) && Date.now() - dashboardRuntime.powerStatusAt <= POWER_REST_MAX_AGE_MS;
-
-  let battery = live
-    ? freshBatteryPercent(data.battery, dashboardRuntime.telemetryLastSeenAt)
-    : null;
-  let batterySource = battery != null ? (data.battery.source || "live telemetry") : "";
-  let batteryVia = battery != null ? "websocket" : "";
-  if (battery == null && restFresh) {
-    battery = freshBatteryPercent(rest.battery, dashboardRuntime.powerStatusAt);
-    if (battery != null) {
-      batterySource = rest.battery.source || "/api/power-status";
-      batteryVia = "rest";
-    }
-  }
-
-  const fromRest = !live && restFresh;
-  return {
-    battery,
-    batterySource,
-    batteryVia,
-    vbus: live ? dashboardNumber(wheel.diag?.vbus)
-      : fromRest ? dashboardNumber(rest.drive_bus_voltage) : null,
-    leftCurrent: live ? dashboardNumber(wheel.current_left)
-      : fromRest ? dashboardNumber(rest.left_motor_current) : null,
-    rightCurrent: live ? dashboardNumber(wheel.current_right)
-      : fromRest ? dashboardNumber(rest.right_motor_current) : null,
-  };
-}
-
-function renderPowerTelemetry(power) {
-  const { battery, vbus, leftCurrent, rightCurrent } = power;
-
-  if (battery != null) {
-    dashboardText("dash-battery-value", `${battery.toFixed(0)}%`);
-    dashboardProgress("dash-battery-bar", battery);
-  } else if (vbus != null) {
-    dashboardText("dash-battery-value", `${vbus.toFixed(1)} V bus`);
-    dashboardProgress("dash-battery-bar", vbus, 60);
-  } else {
-    dashboardText("dash-battery-value", "Not reported");
-    dashboardProgress("dash-battery-bar", null);
-  }
-
-  dashboardText(
-    "dash-power-diagnostics-summary",
-    battery != null
-      ? `${battery.toFixed(0)}% battery`
-      : vbus != null ? `${vbus.toFixed(1)} V drive bus` : "No power telemetry"
-  );
-  dashboardText(
-    "diag-power-battery",
-    battery != null ? `${battery.toFixed(0)}%` : "Not reported"
-  );
-  dashboardText(
-    "diag-power-vbus",
-    vbus == null ? "Not reported" : `${vbus.toFixed(1)} V`
-  );
-  dashboardText(
-    "diag-power-left-current",
-    leftCurrent == null ? "Not reported" : `${Math.abs(leftCurrent).toFixed(2)} A`
-  );
-  dashboardText(
-    "diag-power-right-current",
-    rightCurrent == null ? "Not reported" : `${Math.abs(rightCurrent).toFixed(2)} A`
-  );
-
-  let note =
-    power.batteryVia === "websocket"
-      ? `Battery from ${power.batterySource} via live telemetry.`
-      : power.batteryVia === "rest"
-        ? `Battery from ${power.batterySource} via /api/power-status; live telemetry is disconnected.`
-        : "No fresh battery telemetry from /battery/status or /battery/status_json.";
-  if (vbus == null && leftCurrent == null && rightCurrent == null) {
-    note += " Drive-bus voltage and motor currents are reported only by the ODrive backend.";
-  }
-  dashboardText("diag-power-note", note);
-}
-
 function dashboardMetricObject(data) {
   const fromSocket =
     data.system_metrics ||
@@ -2892,8 +2807,6 @@ function updateDashboardOverview(data) {
   const lidar = data.lidar || {};
   const camera = data.camera || data.camera_status || {};
   const imu = data.imu || data.imu_data || data.imu_status || {};
-  const odom = data.odom || {};
-  const telemetryHealth = data.telemetry_health || {};
   const gamepad = data.gamepad || {};
   const thermals = Array.isArray(data.thermals) ? data.thermals : [];
 
@@ -2903,7 +2816,9 @@ function updateDashboardOverview(data) {
   const memTotal = dashboardNumber(metrics.memory_total_gb, metrics.mem_total_gb, metrics.memory_total);
   const storageUsed = dashboardNumber(metrics.storage_used_gb, metrics.disk_used_gb);
   const storageTotal = dashboardNumber(metrics.storage_total_gb, metrics.disk_total_gb);
-  const power = dashboardPower(data);
+  const battery = dashboardNumber(metrics.battery_percent, metrics.battery, data.battery?.percent);
+  const pack = batterySummary(data.battery);
+  const driveBusVoltage = dashboardNumber(wheel.diag?.vbus);
   const latency = dashboardNumber(metrics.network_latency_ms, metrics.latency_ms);
   const uptime = dashboardNumber(metrics.uptime_sec, metrics.uptime_seconds, data.uptime_sec);
   if (uptime != null) dashboardRuntime.systemUptimeSeconds = uptime;
@@ -2941,7 +2856,29 @@ function updateDashboardOverview(data) {
     dashboardProgress("dash-storage-bar", null);
   }
 
-  renderPowerTelemetry(power);
+  if (pack.voltage != null) {
+    dashboardText(
+      "dash-battery-value",
+      battery != null
+        ? `${pack.voltage.toFixed(2)} V · ${battery.toFixed(0)}%`
+        : `${pack.voltage.toFixed(2)} V`
+    );
+    dashboardProgress("dash-battery-bar", pack.charge);
+  } else if (battery != null) {
+    dashboardText("dash-battery-value", `${battery.toFixed(0)}%`);
+    dashboardProgress("dash-battery-bar", battery);
+  } else if (driveBusVoltage != null) {
+    dashboardText("dash-battery-value", `${driveBusVoltage.toFixed(1)} V bus`);
+    dashboardProgress("dash-battery-bar", driveBusVoltage, 60);
+  } else {
+    dashboardText("dash-battery-value", "Not reported");
+    dashboardProgress("dash-battery-bar", null);
+  }
+
+  const batteryValue = document.getElementById("dash-battery-value");
+  if (batteryValue) {
+    batteryValue.style.color = batteryStateColor(pack.state);
+  }
 
   dashboardText(
     "dash-temperature-value",
@@ -2977,17 +2914,10 @@ function updateDashboardOverview(data) {
   }
 
   const wheelBackend = String(wheel.backend || "").toUpperCase();
-  const wheelHealth = telemetryHealth.wheel_status || wheel._health || {};
-  const wheelFresh = !wheelHealth.state || wheelHealth.state === "live";
-  const wheelError = Boolean(
-    wheel.error || wheel.estopped || wheelHealth.state === "stale"
-  );
-  const wheelReady = Boolean(wheel.backend && wheelFresh && !wheelError);
+  const wheelError = Boolean(wheel.error || wheel.estopped);
+  const wheelReady = Boolean(wheel.backend && !wheelError);
   dashboardBadge("dash-wheels-state", wheelError ? "err" : wheelReady ? "ok" : "", wheelError ? "ERROR" : wheelReady ? "READY" : "CHECKING");
-  dashboardText(
-    "dash-wheels-sub",
-    wheelHealth.state === "stale" ? "Drive: stale telemetry" : `Drive: ${wheelBackend || "--"}`
-  );
+  dashboardText("dash-wheels-sub", `Drive: ${wheelBackend || "--"}`);
   dashboardMarker("wheels", wheelError ? "err" : wheelReady ? "ok" : "", wheelError ? "Error" : wheelReady ? "Ready" : "Checking");
 
   const brushState = actuatorDashboardState(data.brush || {}, "Brush");
@@ -3006,10 +2936,17 @@ function updateDashboardOverview(data) {
 
   // Sensor availability and browser preview are intentionally separate.
   // "Online" describes the robot-side sensor. ON/OFF in the Sensors card
-  // describes only this browser's preview. Without live /ws data the
-  // camera state is unknown, not "Online" or "Unavailable".
-  const cameraKnown = camera.connected != null && ws?.readyState === WebSocket.OPEN;
-  const cameraConnected = cameraKnown && camera.connected === true;
+  // describes only this browser's preview.
+  const cameraConnected =
+    camera.connected === true ||
+    camera.streaming === true ||
+    camera.active === true ||
+    camStreaming;
+  const cameraKnown =
+    camera.connected != null ||
+    camera.streaming != null ||
+    camera.active != null ||
+    camStreaming;
   const cameraState = cameraKnown ? (cameraConnected ? "ok" : "err") : "";
   dashboardService("dash-service-camera", cameraState);
   dashboardServiceNote(
@@ -3031,18 +2968,14 @@ function updateDashboardOverview(data) {
       : cameraKnown ? "Unavailable" : "Status unknown"
   );
 
-  const lidarHealth = telemetryHealth.lidar || lidar._health || {};
-  const lidarFresh = !lidarHealth.state || ["live", "disabled"].includes(lidarHealth.state);
-  const lidarKnown = lidar.connected != null && lidarFresh;
+  const lidarKnown = lidar.connected != null;
   const lidarConnected = lidar.connected === true;
   const lidarState = lidarKnown ? (lidarConnected ? "ok" : "err") : "";
   const lidarRate = dashboardNumber(lidar.hz, lidar.frequency, lidar.scan_rate);
   dashboardService("dash-service-lidar", lidarState);
   dashboardServiceNote(
     "dash-service-lidar",
-    lidarHealth.state === "stale"
-      ? "Stale data"
-      : lidarKnown ? (lidarConnected ? "Online" : "Offline") : "Not reported"
+    lidarKnown ? (lidarConnected ? "Online" : "Offline") : "Not reported"
   );
   dashboardText(
     "dash-lidar-health",
@@ -3065,18 +2998,15 @@ function updateDashboardOverview(data) {
 
   const angular = imu.angular_velocity || imu.gyro || {};
   const accel = imu.linear_acceleration || imu.acceleration || imu.accel || {};
-  const imuHealth = telemetryHealth.imu || imu._health || {};
-  const imuMeasurementsAvailable = [
+  const imuAvailable = [
     angular.x, angular.y, angular.z,
     accel.x, accel.y, accel.z,
     imu.angular_velocity_z, imu.accel_x, imu.accel_y
   ].some(value => Number.isFinite(Number(value)));
-  const imuAvailable = imuMeasurementsAvailable &&
-    (!imuHealth.state || imuHealth.state === "live");
   dashboardService("dash-service-imu", imuAvailable ? "ok" : "");
   dashboardServiceNote(
     "dash-service-imu",
-    imuHealth.state === "stale" ? "Stale data" : imuAvailable ? "Publishing" : "No data"
+    imuAvailable ? "Publishing" : "No data"
   );
   dashboardSensor(
     "dash-imu-status",
@@ -3085,7 +3015,7 @@ function updateDashboardOverview(data) {
     imuAvailable ? "LIVE" : "--",
     imuAvailable
       ? `${dashboardNumber(imu.hz, imu.frequency) || 200} Hz · ROS managed`
-      : imuHealth.state === "stale" ? "Stale /imu/data_raw" : "Waiting for /imu/data_raw"
+      : "Waiting for /imu/data_raw"
   );
 
   const dashOrientation = imu.orientation || imu.quaternion || imu.q || null;
@@ -3100,23 +3030,13 @@ function updateDashboardOverview(data) {
   dashboardText("dash-imu-accel-y", dashAccelY == null ? "--" : dashAccelY.toFixed(2));
   dashboardText("dash-imu-roll", dashRoll == null ? "--" : dashRoll.toFixed(1));
   dashboardText("dash-imu-pitch", dashPitch == null ? "--" : dashPitch.toFixed(1));
-  const odomHealth = telemetryHealth.odom || odom._health || {};
-  const odomFresh = !odomHealth.state || odomHealth.state === "live";
-  const odomX = odomFresh ? dashboardNumber(odom.position?.x) : null;
-  const odomY = odomFresh ? dashboardNumber(odom.position?.y) : null;
-  dashboardText("dash-odom-x", odomX == null ? "--" : odomX.toFixed(2));
-  dashboardText("dash-odom-y", odomY == null ? "--" : odomY.toFixed(2));
 
-  const mksHealth = telemetryHealth.mks_bus || hw._health || {};
-  const mksFresh = !mksHealth.state || mksHealth.state === "live";
-  const mksKnown = hw.bus_connected != null && mksFresh;
+  const mksKnown = hw.bus_connected != null;
   const mksConnected = hw.bus_connected === true;
   dashboardService("dash-service-mks", mksKnown ? (mksConnected ? "ok" : "err") : "");
   dashboardServiceNote(
     "dash-service-mks",
-    mksHealth.state === "stale"
-      ? "Stale data"
-      : mksKnown ? (mksConnected ? "Online" : "Offline") : "Not reported"
+    mksKnown ? (mksConnected ? "Online" : "Offline") : "Not reported"
   );
   dashboardText(
     "sidebar-mks-state",
@@ -3175,7 +3095,113 @@ function updateDashboardOverview(data) {
     Number.isFinite(maxThermal) ? `${maxThermal.toFixed(1)}°C` : "--"
   );
 
+  const batteryReported = battery != null;
+  const leftCurrent = dashboardNumber(wheel.current_left);
+  const rightCurrent = dashboardNumber(wheel.current_right);
+  dashboardText(
+    "dash-power-diagnostics-summary",
+    pack.voltage != null
+      ? `${pack.voltage.toFixed(2)} V pack · ${pack.label}`
+      : batteryReported
+        ? `${battery.toFixed(0)}% battery`
+        : vbus != null ? `${vbus.toFixed(1)} V drive bus` : "No power telemetry"
+  );
+  dashboardText(
+    "diag-power-voltage",
+    pack.voltage == null ? "Not reported" : `${pack.voltage.toFixed(3)} V`
+  );
+  dashboardText("diag-power-state", pack.label || "Not reported");
+  dashboardText(
+    "diag-power-thresholds",
+    pack.voltage == null
+      ? "Not reported"
+      : `low ${pack.lowThreshold.toFixed(1)} V · critical ${pack.criticalThreshold.toFixed(1)} V`
+  );
+  dashboardText(
+    "diag-power-battery",
+    batteryReported ? `${battery.toFixed(0)}%` : "Not reported"
+  );
+  dashboardText(
+    "diag-power-vbus",
+    vbus == null ? "Not reported" : `${vbus.toFixed(1)} V`
+  );
+  dashboardText(
+    "diag-power-left-current",
+    leftCurrent == null ? "Not reported" : `${Math.abs(leftCurrent).toFixed(2)} A`
+  );
+  dashboardText(
+    "diag-power-right-current",
+    rightCurrent == null ? "Not reported" : `${Math.abs(rightCurrent).toFixed(2)} A`
+  );
+  dashboardText(
+    "diag-power-note",
+    pack.voltage != null
+      ? `Pack voltage comes from battery_modbus_node. ${
+          !pack.shutdownEnabled
+            ? "Automatic low-voltage shutdown is not enabled."
+            : `The robot stops the motors and shuts down after ${
+                pack.criticalHoldSec == null
+                  ? 5
+                  : pack.criticalHoldSec.toFixed(0)
+              } s at or below ${pack.criticalThreshold.toFixed(1)} V.`
+        }`
+      : batteryReported
+        ? "Battery telemetry is available from the current WebSocket payload."
+        : "No battery voltage is being published. Start battery_modbus_node; ODrive voltage/current values are shown when available."
+  );
+
+  const powerValue = document.getElementById("diag-power-voltage");
+  if (powerValue) {
+    powerValue.style.color = batteryStateColor(pack.state);
+  }
+
   const diagnosticIssues = [];
+
+  if (pack.state === "critical" || pack.state === "low") {
+    const critical = pack.state === "critical";
+    diagnosticIssues.push({
+      key: "battery-voltage",
+      severity: critical ? "critical" : "warning",
+      subsystem: "Battery",
+      title: critical ? "Critical battery voltage" : "Low battery voltage",
+      summary: `The pack is at ${pack.voltage.toFixed(2)} V.`,
+      impact: critical
+        ? pack.shutdownEnabled
+          ? "The configured safety sequence will stop the motors and request Jetson shutdown if this condition persists."
+          : "Automatic shutdown is not enabled; continued operation can over-discharge the pack."
+        : "Remaining runtime is short and the pack is approaching the shutdown threshold.",
+      recommendation: critical
+        ? "Bring the robot to its charger now, or power it down and charge the pack."
+        : "Finish the current task and put the robot on the charger.",
+      evidence: [
+        ["Pack voltage", `${pack.voltage.toFixed(3)} V`],
+        ["Raw ADC count", pack.raw == null ? "Not reported" : String(pack.raw)],
+        ["Low threshold", `${pack.lowThreshold.toFixed(1)} V`],
+        ["Critical threshold", `${pack.criticalThreshold.toFixed(1)} V`],
+        [
+          "Critical for",
+          pack.criticalForSec == null
+            ? "Not reported"
+            : `${pack.criticalForSec.toFixed(1)} s of ${
+                pack.criticalHoldSec == null
+                  ? 5
+                  : pack.criticalHoldSec.toFixed(1)
+              } s`
+        ],
+        [
+          "Automatic shutdown",
+          !pack.shutdownEnabled
+            ? "Disabled"
+            : pack.shutdownRequested
+              ? "Requested"
+              : "Armed"
+        ]
+      ],
+      actions: [
+        { label: "Power diagnostics", command: "diagnostic-power" }
+      ]
+    });
+  }
 
   if (wheel.estopped) {
     diagnosticIssues.push({
@@ -3185,7 +3211,7 @@ function updateDashboardOverview(data) {
       title: "Emergency stop active",
       summary: "The wheel driver reports that the E-stop latch is active.",
       impact: "All commanded wheel motion is blocked.",
-      recommendation: "Confirm that the area is safe, then click Resume or hold RT continuously for 1.5 seconds with both sticks neutral.",
+      recommendation: "Confirm that the area is safe, then clear the E-stop using Resume or the mapped gamepad action.",
       evidence: [
         ["E-stop flag", "true"],
         ["Backend", wheelBackendName.toUpperCase()],
@@ -3320,18 +3346,13 @@ function updateDashboardOverview(data) {
 
   const ready = document.getElementById("dashboard-readiness");
   const readinessButton = document.getElementById("readiness-diagnostics-button");
-  // While /ws is down, the host-metrics poll still re-renders from the last
-  // payload; leave the disconnected banner from updateDashboardConnection alone.
-  const telemetryLive = ws?.readyState === WebSocket.OPEN;
-  if (telemetryLive) ready?.classList.remove("ready", "warning", "error");
+  ready?.classList.remove("ready", "warning", "error");
 
   const criticalCount = diagnosticIssues.filter(issue => issue.severity === "critical").length;
   const warningCount = diagnosticIssues.filter(issue => issue.severity === "warning").length;
   const firstIssue = diagnosticIssues[0];
 
-  if (!telemetryLive) {
-    // keep the reconnecting / disconnected banner
-  } else if (criticalCount) {
+  if (criticalCount) {
     ready?.classList.add("error");
     dashboardText("dashboard-ready-title", "ATTENTION REQUIRED");
     dashboardText(
@@ -3345,7 +3366,7 @@ function updateDashboardOverview(data) {
       "dashboard-ready-subtitle",
       `${firstIssue.title} — ${firstIssue.impact}`
     );
-  } else {
+  } else if (ws?.readyState === WebSocket.OPEN) {
     ready?.classList.add("ready");
     dashboardText("dashboard-ready-title", "READY FOR OPERATION");
     dashboardText("dashboard-ready-subtitle", "All reported critical systems are online");
@@ -3494,6 +3515,9 @@ async function runDashboardDiagnosticAction(command) {
     case "diagnostic-thermal":
       selectDashboardDiagnostic("thermal", null, true);
       break;
+    case "diagnostic-power":
+      selectDashboardDiagnostic("power", null, true);
+      break;
     case "scan-motors":
       selectDashboardDiagnostic("motors", null, true);
       await scanMotors();
@@ -3575,10 +3599,6 @@ function initDashboardPage() {
   pollSystemHealth();
   setInterval(updateDashboardClock, 1000);
   setInterval(pollSystemHealth, 2000);
-  pollPowerStatus();
-  setInterval(pollPowerStatus, 2000);
-  checkFrontendVersion();
-  setInterval(checkFrontendVersion, 30000);
   setInterval(() => {
     if (document.body.classList.contains("dashboard-active")) loadDashboardBagStats();
   }, 60000);
@@ -3601,15 +3621,8 @@ function setBar(id, value, max) {
 }
 
 async function cmd(node, action) {
-  const response = await fetch(
-    `/api/command/${node}/${action}`,
-    { method: "POST" }
-  );
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok && !result.pending) {
-    throw new Error(result.message || `HTTP ${response.status}`);
-  }
-  return result;
+  try { await fetch(`/api/command/${node}/${action}`, { method: "POST" }); }
+  catch (e) { console.error("Command failed:", e); }
 }
 
 async function sidebarWheelCommand(action) {
@@ -3720,6 +3733,34 @@ async function scanMotors() {
 
 const _motorDirty = {};
 
+// Outstanding current writes, keyed by motor id. /api/mks/set_current only
+// dispatches the ROS service and returns, so its reply says nothing about the
+// motor; the write is confirmed by a later /mks_bus/status frame echoing the
+// requested values back. The deadline stops a write that never lands from
+// holding the field for the rest of the session.
+const _motorPending = {};
+const MOTOR_WRITE_TIMEOUT_MS = 10000;
+
+// Bound to the current inputs' oninput: while the user is typing, incoming
+// status updates must leave the field alone.
+function _motorEdited(motorId) {
+  _motorDirty[motorId] = true;
+  delete _motorPending[motorId];
+}
+
+function _settleMotorWrite(motorId, info) {
+  const pending = _motorPending[motorId];
+  if (!pending) return;
+  // mks_bus_node only records a field it was actually asked to change, so a
+  // value we did not request must not be part of the match.
+  const runOk = pending.run == null || info.run_current_ma === pending.run;
+  const holdOk = pending.hold == null || info.hold_current_pct === pending.hold;
+  if ((runOk && holdOk) || Date.now() > pending.expiresAt) {
+    delete _motorPending[motorId];
+    _motorDirty[motorId] = false;
+  }
+}
+
 async function setMotorCurrent(motorId) {
   const runEl = document.getElementById("hw-m" + motorId + "-run");
   const holdEl = document.getElementById("hw-m" + motorId + "-hold");
@@ -3727,6 +3768,11 @@ async function setMotorCurrent(motorId) {
   const hold = holdEl ? parseInt(holdEl.value) : 0;
   if (!run && !hold) return;
   _motorDirty[motorId] = true;
+  _motorPending[motorId] = {
+    run: run > 0 ? run : null,
+    hold: hold > 0 ? hold : null,
+    expiresAt: Date.now() + MOTOR_WRITE_TIMEOUT_MS,
+  };
   try {
     await fetch("/api/mks/set_current", {
       method: "POST",

@@ -190,8 +190,8 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("enable_camera", default_value="true"),
         DeclareLaunchArgument("enable_mks", default_value="true"),
-        # Direct launch users opt in; normal scripts/start.sh startup enables
-        # the calibrated shared-bus monitor when MKS is enabled.
+        # Explicit launch users opt in; scripts/start.sh enables the deployed
+        # shared-bus monitor during normal full-stack startup.
         DeclareLaunchArgument("enable_battery", default_value="false"),
         DeclareLaunchArgument("enable_lidar", default_value="true"),
         DeclareLaunchArgument("enable_imu", default_value="true"),

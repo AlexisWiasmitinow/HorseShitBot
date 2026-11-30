@@ -77,13 +77,6 @@
 <span id="sidebar-jetson-temp">Waiting for temperature</span>
 </div>
 </div>
-<div class="sidebar-status-row">
-<span class="status-glyph">#</span>
-<div>
-<strong>Dashboard UI</strong>
-<span id="sidebar-frontend-version">unversioned</span>
-</div>
-</div>
 
 <div class="sidebar-emergency-section">
 <div class="sidebar-emergency-heading">
@@ -154,7 +147,7 @@
 </div>
 </header>
 <div class="estop-banner" id="estop-banner" style="display:none">
-<span id="estop-banner-text">E-STOP ACTIVE — press the gamepad button mapped to <b>stop_wheels</b> or click</span>
+<span>E-STOP ACTIVE — press the gamepad button mapped to <b>stop_wheels</b> or click</span>
 <button id="estop-resume-btn" onclick="resumeEstop()" type="button">Resume</button>
 </div>
 <div class="page-content">
@@ -277,7 +270,7 @@
             <div class="health-progress"><i id="dash-storage-bar"></i></div>
           </div>
           <div class="health-row">
-            <span>Power</span>
+            <span>Battery</span>
             <strong id="dash-battery-value">--</strong>
             <div class="health-progress health-progress-green"><i id="dash-battery-bar"></i></div>
           </div>
@@ -351,8 +344,6 @@
             <div><span>Accel Y</span><strong id="dash-imu-accel-y">--</strong><small>m/s²</small></div>
             <div><span>Roll</span><strong id="dash-imu-roll">--</strong><small>°</small></div>
             <div><span>Pitch</span><strong id="dash-imu-pitch">--</strong><small>°</small></div>
-            <div><span>Odom X</span><strong id="dash-odom-x">--</strong><small>m</small></div>
-            <div><span>Odom Y</span><strong id="dash-odom-y">--</strong><small>m</small></div>
           </div>
         </div>
       </article>
@@ -637,6 +628,9 @@
                 </header>
 
                 <div class="diagnostic-summary-grid">
+                  <div><span>Pack voltage</span><strong id="diag-power-voltage">Not reported</strong></div>
+                  <div><span>Battery state</span><strong id="diag-power-state">Not reported</strong></div>
+                  <div><span>Thresholds</span><strong id="diag-power-thresholds">Not reported</strong></div>
                   <div><span>Battery</span><strong id="diag-power-battery">Not reported</strong></div>
                   <div><span>ODrive bus</span><strong id="diag-power-vbus">Not reported</strong></div>
                   <div><span>Left current</span><strong id="diag-power-left-current">Not reported</strong></div>
@@ -644,7 +638,7 @@
                 </div>
 
                 <p class="diagnostic-unavailable-note" id="diag-power-note">
-                  Waiting for power telemetry.
+                  No battery voltage is being published yet.
                 </p>
               </section>
             </section>
@@ -1033,7 +1027,7 @@
         <ul class="controller-tips-list">
           <li>Live input highlights the button or axis you press.</li>
           <li>Hold actions are active only while the button is held.</li>
-          <li>Default safety controls: R3 immediately E-STOPs; hold RT for 1.5 seconds with neutral sticks to request Resume.</li>
+          <li>E-STOP is always active and overrides other commands.</li>
           <li>Changes take effect immediately after saving.</li>
         </ul>
       </div>
@@ -1055,7 +1049,7 @@
 
       <div class="controller-actions-row">
         <div class="controller-actions-left">
-          <button type="button" onclick="resetCtrlConfig()">Reset to defaults (confirm &amp; save)</button>
+          <button type="button" onclick="resetCtrlConfig()">Reset to defaults</button>
           <button type="button" onclick="saveCtrlDefaults()">Save as defaults</button>
         </div>
         <button class="primary" type="button" onclick="saveCtrlConfig()">Save assignments</button>

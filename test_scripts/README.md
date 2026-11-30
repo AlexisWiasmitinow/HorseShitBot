@@ -155,9 +155,9 @@ SCK            23                    SPI1 SCLK
 LED            12                    Backlight GPIO (or tie to 3.3V)
 ```
 
-**Jetson pinmux (why Pi “just works” but Nano can look dead)**  
-- **SPI1 MISO is physical pin 21**, not 22. D/C on **22** is not “the same net” as SPI1 MISO.  
-- Pin **22** is in the **`spi3` (13,16,18,22,37)** group in `jetson-io`. That pin must be muxed as **GPIO**, not as an SPI3 function, or D/C will not behave (backlight on, black glass, software still prints `ok`).  
+**Jetson pinmux (why Pi “just works” but Nano can look dead)**\
+- **SPI1 MISO is physical pin 21**, not 22. D/C on **22** is not “the same net” as SPI1 MISO.\
+- Pin **22** is in the **`spi3` (13,16,18,22,37)** group in `jetson-io`. That pin must be muxed as **GPIO**, not as an SPI3 function, or D/C will not behave (backlight on, black glass, software still prints `ok`).\
 - If D/C is unreliable after checking mux, move **D/C** to another header pin that is **only** GPIO in your config (and update `--dc` / `params.yaml`).
 
 **Raspberry Pi (BCM GPIO + SPI0)**
@@ -181,17 +181,17 @@ Defaults match `params.yaml` / `ILI9341Display` for each platform. Override with
 
 - **`--raw-test` turns the backlight on by default** (GPIO `--led` HIGH). Use **`--raw-no-backlight`** only if you tie LED to 3.3V or use a different backlight circuit.
 - Run `ls /dev/spidev*` — you should see at least one device after SPI is enabled.
-- On **Jetson**, which header SPI maps to **`/dev/spidev0.*` vs `1.*`** depends on the device tree — use **`--spi-loopback`** (MOSI jumpered to MISO) to see which bus matches your pins. Then use that **`--spi-bus`** with **`--raw-test`**.  
-  `sudo apt install python3-spidev`  
-  `python3 ili9341_spi_test.py --spi-loopback --spi-bus 0` and `--spi-bus 1`  
+- On **Jetson**, which header SPI maps to **`/dev/spidev0.*` vs `1.*`** depends on the device tree — use **`--spi-loopback`** (MOSI jumpered to MISO) to see which bus matches your pins. Then use that **`--spi-bus`** with **`--raw-test`**.\
+  `sudo apt install python3-spidev`\
+  `python3 ili9341_spi_test.py --spi-loopback --spi-bus 0` and `--spi-bus 1`\
   With `--spi-bus`, the script uses **kernel chip select** on that `spidev` device (normal `mode=0`). Tegra usually rejects `SPI_NO_CS`, so GPIO bit-bang CS is not the default; use **`--spi-device 1`** if your CS line is CS1 (e.g. pin 26). Only use **`--spi-gpio-cs`** on hosts where the `SPI_NO_CS` ioctl succeeds.
-- Lower **`--raw-baud`** (for example `500000`) if you use long jumpers, or **`--raw-slow`** (50 kHz), or **`--raw-baud 10000`**.  
+- Lower **`--raw-baud`** (for example `500000`) if you use long jumpers, or **`--raw-slow`** (50 kHz), or **`--raw-baud 10000`**.\
 - **If even the lowest baud still fails**, speed is not the bottleneck. Check in order: **(1)** TFT **`VCC` on 3.3 V (pin 1)**, not 5 V. **(2)** **`CS`** = **GND only** *or* **pin 24 only**, never both, and no accidental short. **(3)** **D/C** really on **`--dc`** (default 22) — run `python3 test_scripts/jetson_gpio_wiggle.py 22` and probe the pin; it must toggle. **(4)** **`--chip st7789`**. **(5)** Try the same panel on a Pi to rule out a dead flex.
-- **Solid white** with backlight and SPI OK often means **GRAM or MADCTL/BGR** — try  
-  `./test_scripts/ili9341_spi_test.py --raw-test --spi-bus 0 --raw-madctl 0xE8` then `0x28`, `0x88`, `0xA8`.  
-- If the image is still blank, try **`--raw-dc-invert`**, confirm **`--dc` / `--rst`** and **MOSI/SCK** match **`--spi-loopback`** pins. Optionally **`--raw-init-minimal`** or **`--chip st7789`**.  
-  `./test_scripts/ili9341_spi_test.py --raw-test --spi-bus 0 --raw-dc-invert`  
-  `./test_scripts/ili9341_spi_test.py --raw-test --spi-bus N --raw-diagnose`  
+- **Solid white** with backlight and SPI OK often means **GRAM or MADCTL/BGR** — try\
+  `./test_scripts/ili9341_spi_test.py --raw-test --spi-bus 0 --raw-madctl 0xE8` then `0x28`, `0x88`, `0xA8`.\
+- If the image is still blank, try **`--raw-dc-invert`**, confirm **`--dc` / `--rst`** and **MOSI/SCK** match **`--spi-loopback`** pins. Optionally **`--raw-init-minimal`** or **`--chip st7789`**.\
+  `./test_scripts/ili9341_spi_test.py --raw-test --spi-bus 0 --raw-dc-invert`\
+  `./test_scripts/ili9341_spi_test.py --raw-test --spi-bus N --raw-diagnose`\
   and check the readback lines. **All `ff`** usually means floating MISO or the wrong **`/dev/spidev`**; **all `00`** often means SDO not wired back to the Jetson, MISO held low, or reads not routed on that breakout. **Non-trivial bytes** mean the panel is answering on MISO. Then try **`--spi-device` (0 vs 1)** and **`--spi-mode 3`** if needed.
 
 **What to look for:**
@@ -434,7 +434,7 @@ python3 odriveSerialTest.py -p /dev/ttyACM0 --test-velocity
 python3 odriveSerialTest.py -p /dev/ttyACM0 --test-position
 ```
 
-**Power-cycle persistence test (two-step workflow):**  
+**Power-cycle persistence test (two-step workflow):**\
 After a full power loss, Windows often assigns a **new COM port**. Step 1 saves configuration; you **restart the script** with the new port for step 2.
 
 ```bash
@@ -481,6 +481,102 @@ python3 odriveSerialTest.py -p COM22 --motor-cal-powercycle -a 0
 - Encoder shows changing position when shaft is rotated
 - Velocity test: measured velocity tracks commanded velocity within ~10%
 - After **`--full-cal-powercycle`**, “After save” should show **`encoder.config.pre_calibrated: 1`** before you power-cycle
+
+---
+
+### `battery_discharge_log.py` — Battery discharge / BMS cutoff logging
+
+Reads one N43IC04 channel through `mks_bus_node`'s shared
+`/modbus/read_holding_register` service, converts the raw count to battery
+volts, prints every sample, and appends it to a log file. Each line is flushed
+*and* fsynced, so the log survives the instant the hardware BMS removes power.
+
+**The robot keeps running during the test.** The script never opens a serial
+port: `mks_bus_node` stays the only owner of `/dev/mksbus` and keeps arbitrating
+between the motors and the ADC, so logging cannot corrupt a motor transaction.
+When the bus owner reports that a motor transaction is in flight, the read is
+retried instead of being forced through.
+
+**This tool never shuts the robot down**, however low the voltage goes, and it
+keeps logging below 20 V — that is the point, so the BMS cutoff voltage can be
+observed. The automatic low-voltage shutdown lives in the ROS
+`battery_modbus_node`, not here.
+
+Start the normal stack first, and source the workspace so
+`horseshitbot_interfaces` is importable.
+
+**Calibration** (measured 2026-09-25, same constants as
+`horseshitbot/drivers/modbus_adc.py`):
+
+```
+voltage = (raw + 15.2) / 49.25
+```
+
+| Battery | Raw count |
+|---------|-----------|
+| 20 V | 970 |
+| 22 V | 1068 |
+| 24 V | 1167 |
+| 26 V | 1265 |
+| 28 V | 1364 |
+
+**Usage:**
+
+```bash
+# Terminal 1 — the robot, as usual
+./scripts/start.sh
+
+# Terminal 2 — defaults: slave 33, channel 1, one sample per second,
+# appending to /home/hsb/battery_logs/battery_discharge.log
+source install/setup.bash
+python3 test_scripts/battery_discharge_log.py
+
+# Faster sampling into a named log
+python3 test_scripts/battery_discharge_log.py --period 0.5 \
+  --log-file /home/hsb/battery_logs/bms_cutoff_test.log
+```
+
+**Run it in GNU screen** so it keeps sampling after the SSH session drops:
+
+```bash
+screen -S battery
+source ~/HorseShitBot/install/setup.bash
+python3 ~/HorseShitBot/test_scripts/battery_discharge_log.py
+# detach: Ctrl-A then D
+# reattach: screen -r battery
+# follow the log from another shell:
+tail -f /home/hsb/battery_logs/battery_discharge.log
+```
+
+**Output format:**
+
+```
+# session start 2026-09-25 12:34:50 service=/modbus/read_holding_register slave=33 channel=1 register=0x0000 period=1.0s
+# voltage = (raw + 15.2) / 49.25 | low <= 22.0 V | critical <= 20.0 V | automatic shutdown: DISABLED (BMS cutoff test)
+2026-09-25 12:34:56, raw=1364, voltage=28.004
+2026-09-25 12:34:57, error=shared-bus service request timed out
+# below 20.0 V at 2026-09-25 13:41:07 — this tool keeps logging until the BMS cuts power
+# session end 2026-09-25 13:58:02 samples=4986 errors=3 lowest_voltage=18.221 at 2026-09-25 13:58:01
+```
+
+**Options:**
+
+| Option | Default | Purpose |
+|--------|---------|---------|
+| `--period` | `1.0` | seconds between samples |
+| `--retries` | `3` | extra attempts per sample on a busy bus or read error |
+| `--retry-delay` | `0.1` | seconds between those attempts |
+| `--timeout` | `1.0` | seconds to wait for one service response |
+| `--service-wait` | `15.0` | seconds to wait for the service at startup |
+| `--slave` / `--channel` | `33` / `1` | ADC device and channel |
+| `--log-file` | `/home/hsb/battery_logs/battery_discharge.log` | appended log |
+
+**What to look for:**
+
+- Voltage falls smoothly; a sample that fails every retry is logged as
+  `error=` and sampling continues
+- The last logged line before the log stops is the BMS cutoff point
+- `Ctrl-C` prints a summary with the sample count and the lowest voltage seen
 
 ---
 

@@ -28,19 +28,19 @@ left/right linear speed and integrates differential-drive motion:
 - `v = (v_right + v_left) / 2`
 - `yaw_rate = (v_right - v_left) / wheel_separation`
 
-The stack observed during the original issue investigation used
-`meters_per_motor_turn: 0.084 m` and `wheel_separation: 0.40 m`. The integration
-branch now preserves the newer 16/52 drivetrain configuration:
-`meters_per_motor_turn = (16/52) * 0.420 = 0.129230769 m`. That calculated value
-still requires an onsite travel measurement. Despite the variable name
-`_actual_*`, these values
-are command/ramp state sent to the motor controller, not measured wheel
+Current `main` uses the 16/52 reduction merged by PR #26:
+`meters_per_motor_turn = (16 / 52) * 0.420 = 0.129230769 m` and
+`wheel_separation: 0.40 m`. The historical bags analyzed below predate that
+change and were recorded under the older `0.084 m` model; the offline metrics
+therefore retain the historical configuration rather than retroactively
+reinterpreting the recordings. Despite the variable name `_actual_*`, these
+values are command/ramp state sent to the motor controller, not measured wheel
 encoder speed. `/odom` and `odom -> base_link` therefore describe predicted
 motion. Navigation consumes this `/odom` directly.
 
-The historical `/cmd_vel` conversion was not standard ROS differential-drive
-kinematics. It clamped both `linear.x` and `angular.z` to `[-1, 1]`, then
-treated them as normalized mixer inputs:
+The deployed `/cmd_vel` conversion is also not standard ROS differential-drive
+kinematics. It clamps both `linear.x` and `angular.z` to `[-1, 1]`, then treats
+them as normalized mixer inputs:
 
 ```text
 left_rpm  = (linear.x - angular.z) * max_rpm
@@ -52,31 +52,16 @@ This ignores `wheel_separation` during command conversion and scales a
 `max_speed_ms: 1.5` and `wheel_separation: 0.40`, the resulting open-loop yaw
 rate is `7.5 rad/s`, not `1 rad/s`. This explains much of the enormous turning
 overprediction in historical `/odom`; it is separate from any traction fault.
-The issue/integration branch replaces this mixer with SI-unit kinematics and
-common-factor wheel-speed saturation. The change is tested offline but has not
-been deployed or physically validated.
+A separate, uncommitted Issue #23 worktree prototypes SI-unit kinematics and
+common-factor wheel-speed saturation. That runtime change is not part of this
+analysis PR and has not been deployed or physically validated.
 
 The prior e-stop resume path cleared its software latch before confirming that
-the asynchronous MKS hardware-latch release succeeded. The issue branch now
-uses fail-closed `active -> releasing -> clear` state transitions. A release
-token rejects stale callbacks; failures and timeouts return to `active`;
-velocity commands remain inhibited until confirmation; and stale nonzero
-commands are cleared before release. The dashboard and gamepad use a dedicated
-resume service rather than overloading stop. Because no safe MKS release
-protocol is physically verified, normal operation returns failure and leaves
-the software latch active without issuing recovery register writes.
-
-Mocked tests cover release-state success, failure, timeout, late response,
-concurrent e-stop, command inhibition, and malformed replies. Onsite testing
-confirmed that `REG_EMERGENCY_STOP=0` is not a supported release: the manual
-documents only `F7=1` for stopping. Firmware 1.0.5 added a generic `0x41`
-restart, but the installed firmware is unknown and the manual does not
-guarantee zero retained motion after restart. Repository history indicates that
-an F3 disable/enable cycle previously recovered these controllers. An opt-in
-candidate therefore performs acknowledged F3 disable, acknowledged zero-speed
-overwrite, acknowledged F3 enable, and F1 stopped-state verification on both
-wheel controllers. Any partial failure disables both. It remains disabled by
-default pending a secured, supervised hardware validation.
+the asynchronous MKS hardware-latch release succeeded. The same uncommitted
+worktree prototypes a fail-closed state machine and mocked tests, but none of
+that production/safety code is included here. It requires a separate review
+and onsite verification because older firmware may require a different
+documented latch-clear sequence.
 
 ### IMU
 
@@ -142,14 +127,19 @@ and 2 cached online, LiDAR scanning with points, and current battery/host
 metrics. Wheel, MKS bus, LiDAR, battery, recorder, network, and host metrics
 were populated.
 
-The dashboard observed during that live snapshot was not a complete
-sensor-health display: it lacked IMU/odometry subscriptions and receipt-time
-freshness, and its wheel-speed fallback constants disagreed with the then
-deployed configuration. The integration branch adds IMU and odometry payloads,
-receipt-time health (`live`, `no_data`, `stale`, `error`, or `disabled`) for
-navigation telemetry, and uses the wheel driver's runtime
-`meters_per_motor_turn` value with the current 16/52 fallback. Cached MKS
-connectivity is still not equivalent to a fresh active controller query.
+The dashboard is not a complete sensor-health display:
+
+- its backend subscribes to neither `/imu/data_raw` nor `/odom`; the frontend
+  IMU card therefore remains at "waiting" even while live IMU data exists, and
+  there is no independent odometry display;
+- wheel, MKS, and LiDAR callbacks store no receipt timestamp, so old cached
+  values can continue looking healthy after publication stops;
+- `/mks_bus/status` explicitly republishes cached connectivity without
+  probing, so "online" is not proof of current communication;
+- the UI has no distinct disabled state for these sensors;
+- frontend wheel-speed constants (`0.093333 m/turn`, `3.0 m/s`) differ from
+  deployed wheel configuration (`0.084 m/turn`, `1.5 m/s`), making displayed
+  linear speed unreliable.
 
 The issue branch now distinguishes requested/pending release, confirmed
 release, and release error in wheel status and the dashboard. The deployed
